@@ -1,0 +1,6 @@
+name: "graphic-design"
+displayName: "Pixel Studio"
+author: "FFW"
+description: "Картинки, GIF и карты на логических дисплеях"
+version: "1.0"
+minGameVersion: "146"
