@@ -1,0 +1,556 @@
+// Пиксель-студия: картинки, GIF и карты на логических дисплеях
+
+var LB = Packages.mindustry.world.blocks.logic.LogicBlock;
+var Schem = Packages.mindustry.game.Schematic;
+
+var MAX_FRAMES = 20;    // кадров из GIF
+var MAX_LINES = 998;    // строк кода в одном процессоре
+var MAX_PROCS = 600;
+
+var QUALITY = [
+    {name: "Низкое", px: 4, levels: 4},
+    {name: "Среднее", px: 3, levels: 6},
+    {name: "Высокое", px: 2, levels: 8},
+    {name: "Макс", px: 1, levels: 16}
+];
+var TYPES = [
+    {name: "Обычный", block: "logic-display"},
+    {name: "Большой", block: "large-logic-display"},
+    {name: "Бесшовный", block: "tile-logic-display"}
+];
+
+var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false};
+var source = null;      // {name, frames: [{w, h, data, delay}]}
+var result = null;      // {schematic, ...}
+var errorText = null;
+var dialog = null, previewTex = null;
+
+// ---------- чтение GIF ----------
+
+function decodeGif(bytes){
+    var p = 0;
+    function u8(){
+        if(p >= bytes.length) throw new Error("GIF повреждён");
+        return bytes[p++] & 255;
+    }
+    function u16(){ var a = u8(); return a | (u8() << 8); }
+    function table(n){
+        var t = [];
+        for(var i = 0; i < n; i++){
+            var r = u8(), g = u8(), b = u8();
+            t.push((r << 16) | (g << 8) | b);
+        }
+        return t;
+    }
+    function blocks(){
+        var out = [], n;
+        while((n = u8()) != 0){
+            for(var i = 0; i < n; i++) out.push(u8());
+        }
+        return out;
+    }
+    function lzw(min, data, count){
+        var clear = 1 << min, end = clear + 1;
+        var prefix = [], suffix = [], first = [], stack = [], out = [];
+        var size = min + 1, next = end + 1, old = -1;
+        var bits = 0, have = 0, pos = 0, i;
+        for(i = 0; i < clear; i++){ prefix[i] = -1; suffix[i] = i; first[i] = i; }
+        while(out.length < count){
+            while(have < size){
+                if(pos >= data.length) return out;
+                bits |= data[pos++] << have;
+                have += 8;
+            }
+            var code = bits & ((1 << size) - 1);
+            bits >>>= size;
+            have -= size;
+            if(code == clear){ size = min + 1; next = end + 1; old = -1; continue; }
+            if(code == end) break;
+            if(code > next || (old == -1 && code >= clear)) throw new Error("GIF повреждён");
+            if(old != -1 && next < 4096){
+                prefix[next] = old;
+                first[next] = first[old];
+                suffix[next] = code == next ? first[old] : first[code];
+                next++;
+                if(next == (1 << size) && size < 12) size++;
+            }
+            old = code;
+            var c = code;
+            while(c != -1){ stack.push(suffix[c]); c = prefix[c]; }
+            while(stack.length > 0) out.push(stack.pop());
+        }
+        return out;
+    }
+
+    p = 6;
+    var W = u16(), H = u16(), flags = u8();
+    u8(); u8();
+    if(W * H > 1500000) throw new Error("GIF слишком большой, уменьши его до 800x800");
+    var global = (flags & 128) ? table(2 << (flags & 7)) : null;
+
+    var canvas = [], i;
+    for(i = 0; i < W * H; i++) canvas[i] = 0;
+    var frames = [], delay = 100, trans = -1, disposal = 0;
+
+    while(p < bytes.length && frames.length < 150){
+        var tag = u8();
+        if(tag == 0x3B) break;
+        if(tag == 0x21){
+            var label = u8();
+            var ext = blocks();
+            if(label == 0xF9){
+                disposal = (ext[0] >> 2) & 7;
+                delay = (ext[1] | (ext[2] << 8)) * 10;
+                if(delay < 20) delay = 100;
+                trans = (ext[0] & 1) ? ext[3] : -1;
+            }
+            continue;
+        }
+        if(tag != 0x2C) break;
+
+        var x = u16(), y = u16(), w = u16(), h = u16(), f = u8();
+        var colors = (f & 128) ? table(2 << (f & 7)) : global;
+        var min = u8();
+        var idx = lzw(min, blocks(), w * h);
+
+        var rows = [], r;
+        if(f & 64){
+            var starts = [0, 4, 2, 1], steps = [8, 8, 4, 2];
+            for(var s = 0; s < 4; s++){
+                for(r = starts[s]; r < h; r += steps[s]) rows.push(r);
+            }
+        }else{
+            for(r = 0; r < h; r++) rows.push(r);
+        }
+
+        var backup = disposal == 3 ? canvas.slice() : null;
+        for(var row = 0; row < h; row++){
+            var cy = y + rows[row];
+            for(var col = 0; col < w; col++){
+                var v = idx[row * w + col];
+                if(v === undefined || v == trans || x + col >= W || cy >= H) continue;
+                canvas[cy * W + x + col] = colors[v];
+            }
+        }
+        frames.push({w: W, h: H, data: canvas.slice(), delay: delay});
+
+        if(disposal == 2){
+            for(var a = y; a < Math.min(H, y + h); a++){
+                for(var b = x; b < Math.min(W, x + w); b++) canvas[a * W + b] = 0;
+            }
+        }else if(disposal == 3){
+            canvas = backup;
+        }
+        delay = 100; trans = -1; disposal = 0;
+    }
+    if(frames.length == 0) throw new Error("В GIF нет кадров");
+
+    // прореживаем до MAX_FRAMES, сохраняя общую длительность
+    if(frames.length > MAX_FRAMES){
+        var picked = [], step = frames.length / MAX_FRAMES;
+        for(i = 0; i < MAX_FRAMES; i++){
+            var from = Math.floor(i * step), to = Math.floor((i + 1) * step), sum = 0;
+            for(var k = from; k < to; k++) sum += frames[k].delay;
+            picked.push({w: W, h: H, data: frames[from].data, delay: sum});
+        }
+        frames = picked;
+    }
+    return frames;
+}
+
+// ---------- загрузка файла ----------
+
+function fromPixmap(pix){
+    var w = pix.width, h = pix.height;
+    var k = Math.max(1, Math.max(w, h) / 1000);
+    var nw = Math.max(1, Math.floor(w / k)), nh = Math.max(1, Math.floor(h / k));
+    var data = [];
+    for(var y = 0; y < nh; y++){
+        for(var x = 0; x < nw; x++){
+            var c = pix.get(Math.floor(x * k), Math.floor(y * k));
+            var a = c & 255;
+            var r = ((c >>> 24) & 255) * a / 255, g = ((c >>> 16) & 255) * a / 255, b = ((c >>> 8) & 255) * a / 255;
+            data.push((Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b));
+        }
+    }
+    return {w: nw, h: nh, data: data, delay: 100};
+}
+
+function loadFile(file){
+    var ext = String(file.extension()).toLowerCase();
+    var frames;
+    if(ext == "gif"){
+        frames = decodeGif(file.readBytes());
+    }else{
+        var pix;
+        if(ext == "msav"){
+            var MapIO = Packages.mindustry.io.MapIO;
+            pix = MapIO.generatePreview(MapIO.createMap(file, true));
+        }else{
+            pix = new Pixmap(file);
+        }
+        frames = [fromPixmap(pix)];
+        pix.dispose();
+    }
+    source = {name: String(file.nameWithoutExtension()), frames: frames};
+    opt.rot = 0;
+    opt.flip = false;
+}
+
+// ---------- картинка -> код ----------
+
+// поворот по часовой (rot * 90 градусов), потом отражение слева направо
+function turn(frame, rot, flip){
+    if(rot == 0 && !flip) return frame;
+    var w = rot % 2 == 0 ? frame.w : frame.h;
+    var h = rot % 2 == 0 ? frame.h : frame.w;
+    var out = [];
+    for(var y = 0; y < h; y++){
+        for(var x = 0; x < w; x++){
+            var u = flip ? w - 1 - x : x;
+            var sx = u, sy = y;
+            if(rot == 1){ sx = y; sy = frame.h - 1 - u; }
+            if(rot == 2){ sx = frame.w - 1 - u; sy = frame.h - 1 - y; }
+            if(rot == 3){ sx = frame.w - 1 - y; sy = u; }
+            out.push(frame.data[sy * frame.w + sx]);
+        }
+    }
+    return {w: w, h: h, data: out, delay: frame.delay};
+}
+
+// масштабирует кадр в сетку с сохранением пропорций
+// fill: заполнить экран с обрезкой краёв, иначе вписать целиком
+function scale(frame, dw, dh, px, levels, fill){
+    var gw = Math.ceil(dw / px), gh = Math.ceil(dh / px);
+    var kx = dw / frame.w, ky = dh / frame.h;
+    var k = fill ? Math.max(kx, ky) : Math.min(kx, ky);
+    var ox = (dw - frame.w * k) / 2, oy = (dh - frame.h * k) / 2;
+    var step = 255 / (levels - 1);
+    var out = [];
+    for(var y = 0; y < gh; y++){
+        for(var x = 0; x < gw; x++){
+            var r = 0, g = 0, b = 0;
+            for(var j = 0; j < 3; j++){
+                for(var i = 0; i < 3; i++){
+                    var sx = Math.floor(((x + (i + 0.5) / 3) * px - ox) / k);
+                    var sy = Math.floor(((y + (j + 0.5) / 3) * px - oy) / k);
+                    if(sx < 0 || sy < 0 || sx >= frame.w || sy >= frame.h) continue;
+                    var c = frame.data[sy * frame.w + sx];
+                    r += c >> 16; g += (c >> 8) & 255; b += c & 255;
+                }
+            }
+            r = Math.round(Math.round(r / 9 / step) * step);
+            g = Math.round(Math.round(g / 9 / step) * step);
+            b = Math.round(Math.round(b / 9 / step) * step);
+            out.push((r << 16) | (g << 8) | b);
+        }
+    }
+    return {w: gw, h: gh, data: out};
+}
+
+// объединяет одинаковые пиксели в прямоугольники
+function rects(img, x0, y0, w, h){
+    var used = [], list = [];
+    for(var y = 0; y < h; y++){
+        for(var x = 0; x < w; x++){
+            if(used[y * w + x]) continue;
+            var c = img.data[(y0 + y) * img.w + x0 + x];
+            var rw = 1, rh = 1;
+            while(x + rw < w && !used[y * w + x + rw] && img.data[(y0 + y) * img.w + x0 + x + rw] == c) rw++;
+            var grow = true;
+            while(grow && y + rh < h){
+                for(var i = 0; i < rw; i++){
+                    if(used[(y + rh) * w + x + i] || img.data[(y0 + y + rh) * img.w + x0 + x + i] != c){
+                        grow = false;
+                        break;
+                    }
+                }
+                if(grow) rh++;
+            }
+            for(var b = 0; b < rh; b++){
+                for(var a = 0; a < rw; a++) used[(y + b) * w + x + a] = true;
+            }
+            list.push({x: x0 + x, y: y0 + y, w: rw, h: rh, c: c});
+        }
+    }
+    list.sort((m, n) => m.c - n.c);
+    return list;
+}
+
+function drawLines(list, dh, px){
+    var lines = [], n = 0, last = -1;
+    for(var i = 0; i < list.length; i++){
+        var r = list[i];
+        if(n >= 200){
+            lines.push("drawflush display1");
+            n = 0;
+            last = -1;
+        }
+        if(r.c != last){
+            last = r.c;
+            lines.push("draw color " + (r.c >> 16) + " " + ((r.c >> 8) & 255) + " " + (r.c & 255) + " 255 0 0");
+            n++;
+        }
+        lines.push("draw rect " + (r.x * px) + " " + (dh - (r.y + r.h) * px) + " " + (r.w * px) + " " + (r.h * px) + " 0 0");
+        n++;
+    }
+    lines.push("drawflush display1");
+    return lines;
+}
+
+// делит экран на области, пока код каждой не влезет в один процессор
+function programs(images, dh, px, delay){
+    var out = [];
+    function split(x, y, w, h){
+        if(out.length > MAX_PROCS) return;
+        var parts = [], same = true, total = 0, i;
+        var area = w * h;
+        // заведомо не влезет: не считаем зря
+        if(area <= 4000){
+            for(i = 0; i < images.length; i++){
+                parts.push(drawLines(rects(images[i], x, y, w, h), dh, px));
+                if(i > 0 && parts[i].join("\n") != parts[0].join("\n")) same = false;
+            }
+            var n = same ? 1 : parts.length;
+            for(i = 0; i < n; i++) total += parts[i].length + 1;
+            if(n > 1) total += 5 + n;
+
+            if(total <= MAX_LINES){
+                if(n == 1){
+                    out.push(parts[0].join("\n"));
+                }else{
+                    var code = ["op idiv f @time " + delay, "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
+                    var at = 5 + n;
+                    for(i = 0; i < n; i++){
+                        code.push("jump " + at + " always 0 0");
+                        at += parts[i].length + 1;
+                    }
+                    for(i = 0; i < n; i++){
+                        code = code.concat(parts[i]);
+                        code.push("end");
+                    }
+                    out.push(code.join("\n"));
+                }
+                return;
+            }
+        }
+        if(w >= h && w > 1){
+            var a = Math.floor(w / 2);
+            split(x, y, a, h);
+            split(x + a, y, w - a, h);
+        }else if(h > 1){
+            var b = Math.floor(h / 2);
+            split(x, y, w, b);
+            split(x, y + b, w, h - b);
+        }else{
+            throw new Error("Слишком много кадров для одного процессора");
+        }
+    }
+    split(0, 0, images[0].w, images[0].h);
+    if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
+    return out;
+}
+
+// ---------- расстановка блоков ----------
+
+// свободные места для процессоров вокруг дисплея, откуда достаёт связь
+function places(bw, bh, tiled, proc){
+    var s = proc.size, range = proc.range / Vars.tilesize;
+    var R = Math.ceil(range) + 2;
+    var list = [];
+    for(var y = -Math.ceil(R / s) * s; y < bh + R; y += s){
+        for(var x = -Math.ceil(R / s) * s; x < bw + R; x += s){
+            if(x + s > 0 && x < bw && y + s > 0 && y < bh) continue;
+            var cx = x + s / 2, cy = y + s / 2;
+            var tx = 0, ty = 0, mx = bw / 2, my = bh / 2, size = bw;
+            if(tiled){
+                tx = Math.max(0, Math.min(bw - 1, Math.floor(cx)));
+                ty = Math.max(0, Math.min(bh - 1, Math.floor(cy)));
+                mx = tx + 0.5; my = ty + 0.5; size = 1;
+            }
+            var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
+            if(dist > range + size / 2 - 0.5) continue;
+            var gap = Math.max(-x - s, x - bw, -y - s, y - bh);
+            list.push({x: x, y: y, tx: tx, ty: ty, order: gap * 1000 + dist});
+        }
+    }
+    list.sort((a, b) => a.order - b.order);
+    return list;
+}
+
+function build(){
+    var type = TYPES[opt.type], q = QUALITY[opt.quality];
+    var block = Vars.content.block(type.block);
+    if(block == null) throw new Error("В этой версии игры нет такого дисплея");
+    var tiled = opt.type == 2;
+    var frames = source.frames.map(f => turn(f, opt.rot, opt.flip));
+    var first = frames[0];
+
+    var bw, bh, dw, dh;
+    if(tiled){
+        var aspect = first.w / first.h;
+        bw = aspect >= 1 ? opt.tiles : Math.max(2, Math.round(opt.tiles * aspect));
+        bh = aspect >= 1 ? Math.max(2, Math.round(opt.tiles / aspect)) : opt.tiles;
+        dw = 32 * bw - 12;
+        dh = 32 * bh - 12;
+    }else{
+        bw = bh = block.size;
+        dw = dh = block.displaySize;
+    }
+
+    var images = frames.map(f => scale(f, dw, dh, q.px, q.levels, opt.fill));
+    var sum = 0;
+    source.frames.forEach(f => sum += f.delay);
+    var delay = Math.max(200, Math.round(sum / source.frames.length));
+    var codes = programs(images, dh, q.px, delay);
+
+    var proc = Vars.content.block("micro-processor");
+    var spots = places(bw, bh, tiled, proc);
+    if(images.length > 1 || spots.length < codes.length){
+        proc = Vars.content.block("logic-processor");
+        spots = places(bw, bh, tiled, proc);
+    }
+    if(spots.length < codes.length) throw new Error("Процессоры не помещаются: нужно " + codes.length + ", мест " + spots.length + ". Уменьши качество");
+    spots = spots.slice(0, codes.length);
+
+    var minX = 0, minY = 0, maxX = bw, maxY = bh;
+    spots.forEach(s => {
+        minX = Math.min(minX, s.x); minY = Math.min(minY, s.y);
+        maxX = Math.max(maxX, s.x + proc.size); maxY = Math.max(maxY, s.y + proc.size);
+    });
+    var width = maxX - minX, height = maxY - minY;
+    if(width > 64 || height > 64) throw new Error("Схема больше 64x64. Уменьши качество или размер");
+
+    var tiles = new Seq();
+    var off = Math.floor((block.size - 1) / 2);
+    if(tiled){
+        for(var y = 0; y < bh; y++){
+            for(var x = 0; x < bw; x++) tiles.add(new Schem.Stile(block, x - minX, y - minY, null, 0));
+        }
+    }else{
+        tiles.add(new Schem.Stile(block, off - minX, off - minY, null, 0));
+    }
+
+    var pOff = Math.floor((proc.size - 1) / 2);
+    for(var i = 0; i < codes.length; i++){
+        var s = spots[i];
+        var px = s.x + pOff - minX, py = s.y + pOff - minY;
+        var lx = (tiled ? s.tx : off) - minX, ly = (tiled ? s.ty : off) - minY;
+        var links = new Seq();
+        links.add(new LB.LogicLink(lx - px, ly - py, "display1", true));
+        tiles.add(new Schem.Stile(proc, px, py, LB.compress(codes[i], links), 0));
+    }
+
+    var tags = new StringMap();
+    tags.put("name", source.name);
+    return {
+        schematic: new Schem(tiles, tags, width, height),
+        image: images[0], px: q.px, dw: dw, dh: dh,
+        procs: codes.length, width: width, height: height, frames: images.length
+    };
+}
+
+// ---------- ресурсы ----------
+
+function missing(schematic){
+    var st = Vars.state;
+    if(!st.isGame() || st.rules.infiniteResources || st.rules.editor) return null;
+    var core = Vars.player.team().core();
+    if(core == null) return "Нет ядра";
+    var need = schematic.requirements(), lines = [];
+    Vars.content.items().each(item => {
+        var n = need.get(item), have = core.items.get(item);
+        if(n > have) lines.push(item.localizedName + ": нужно " + n + ", есть " + have);
+    });
+    return lines.length == 0 ? null : "Не хватает ресурсов!\n" + lines.join("\n");
+}
+
+function costText(schematic){
+    var need = schematic.requirements(), lines = [];
+    Vars.content.items().each(item => {
+        var n = need.get(item);
+        if(n > 0) lines.push(item.localizedName + " " + n);
+    });
+    return lines.join(", ");
+}
+
+// ---------- окно ----------
+
+function preview(){
+    var img = result.image;
+    var pix = new Pixmap(result.dw, result.dh);
+    for(var y = 0; y < result.dh; y++){
+        for(var x = 0; x < result.dw; x++){
+            var c = img.data[Math.floor(y / result.px) * img.w + Math.floor(x / result.px)];
+            pix.setRaw(x, y, (c << 8) | 255);
+        }
+    }
+    if(previewTex != null) previewTex.dispose();
+    previewTex = new Texture(pix);
+    pix.dispose();
+    return new TextureRegionDrawable(new TextureRegion(previewTex));
+}
+
+function recalc(){
+    result = null;
+    errorText = null;
+    if(source != null){
+        try{
+            result = build();
+        }catch(e){
+            errorText = String(e.message || e);
+            Log.err("[graphic-design] " + e);
+        }
+    }
+    rebuild();
+}
+
+function choose(){
+    var done = file => Core.app.post(() => {
+        try{
+            loadFile(file);
+            recalc();
+        }catch(e){
+            source = null;
+            result = null;
+            errorText = "Не открылся файл: " + (e.message || e);
+            rebuild();
+        }
+    });
+    var p = Vars.platform;
+    if(typeof p.showMultiFileChooser === "function"){
+        p.showMultiFileChooser(done, "png", "jpg", "jpeg", "bmp", "gif", "msav");
+    }else{
+        Packages.mindustry.ui.FileChooser.open("png", "jpg", "jpeg", "bmp", "gif", "msav").submit(done);
+    }
+}
+
+function place(){
+    Vars.schematics.add(result.schematic);
+    if(Vars.state.isGame()){
+        dialog.hide();
+        Vars.ui.schematics.hide();
+        Vars.control.input.useSchematic(result.schematic);
+    }else{
+        Vars.ui.showInfo("Схема сохранена");
+        dialog.hide();
+    }
+}
+
+function rebuild(){
+    dialog.cont.clear();
+    dialog.cont.pane(t => {
+        t.table(row => {
+            TYPES.forEach((type, i) => {
+                row.button(type.name, Styles.togglet, () => { opt.type = i; recalc(); })
+                    .size(150, 50).pad(3).checked(opt.type == i);
+            });
+        }).row();
+
+        if(opt.type == 2){
+            t.table(row => {
+                row.button("-", () => { opt.tiles = Math.max(2, opt.tiles - 1); recalc(); }).size(50);
+                row.add("Размер: " + opt.tiles).pad(8);
+                row.button("+", () => { opt.tiles = Math.min(16, opt.tiles + 1); recalc(); }).size(50);
+            }).padTop(6).row();
+   
