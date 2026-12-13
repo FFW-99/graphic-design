@@ -553,4 +553,56 @@ function rebuild(){
                 row.add("Размер: " + opt.tiles).pad(8);
                 row.button("+", () => { opt.tiles = Math.min(16, opt.tiles + 1); recalc(); }).size(50);
             }).padTop(6).row();
-   
+        }
+
+        t.table(row => {
+            QUALITY.forEach((q, i) => {
+                row.button(q.name, Styles.togglet, () => { opt.quality = i; recalc(); })
+                    .size(110, 45).pad(2).checked(opt.quality == i);
+            });
+        }).padTop(6).row();
+
+        t.table(row => {
+            row.button("Вписать", Styles.togglet, () => { opt.fill = false; recalc(); })
+                .size(150, 45).pad(2).checked(!opt.fill);
+            row.button("Заполнить", Styles.togglet, () => { opt.fill = true; recalc(); })
+                .size(150, 45).pad(2).checked(opt.fill);
+        }).padTop(6).row();
+
+        t.table(row => {
+            row.button("Повернуть", () => { opt.rot = (opt.rot + 1) % 4; recalc(); })
+                .size(150, 45).pad(2);
+            row.button("Отразить", Styles.togglet, () => { opt.flip = !opt.flip; recalc(); })
+                .size(150, 45).pad(2).checked(opt.flip);
+        }).padTop(2).row();
+
+        t.button("Выбрать файл", Icon.upload, () => choose()).size(260, 55).padTop(8).row();
+
+        if(errorText != null) t.add("[scarlet]" + errorText).width(440).wrap().padTop(8).row();
+
+        if(result != null){
+            var k = 300 / Math.max(result.dw, result.dh);
+            t.image(preview()).size(result.dw * k, result.dh * k).padTop(8).row();
+            t.add("Процессоров: " + result.procs + "   Размер: " + result.width + "x" + result.height + "   Кадров: " + result.frames).padTop(6).row();
+            t.add(costText(result.schematic)).width(440).wrap().padTop(4).row();
+
+            var lack = missing(result.schematic);
+            if(lack != null) t.add("[scarlet]" + lack).padTop(6).row();
+
+            t.button("Создать схему", Icon.ok, () => place()).size(260, 55).padTop(8).row();
+        }
+    }).grow();
+}
+
+function open(){
+    if(dialog == null){
+        dialog = new BaseDialog("Пиксель-студия");
+        dialog.addCloseButton();
+    }
+    rebuild();
+    dialog.show();
+}
+
+Events.on(ClientLoadEvent, e => {
+    Vars.ui.schematics.buttons.button("Графика", Icon.image, () => open());
+});
