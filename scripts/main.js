@@ -301,6 +301,7 @@ function drawLines(list, dh, px){
 // делит экран на области, пока код каждой не влезет в один процессор
 function programs(images, dh, px, delay){
     var out = [];
+    var longest = 0;    // самый длинный кадр среди всех процессоров
     function split(x, y, w, h){
         if(out.length > MAX_PROCS) return;
         var parts = [], same = true, total = 0, i;
@@ -319,8 +320,9 @@ function programs(images, dh, px, delay){
                 if(n == 1){
                     out.push(parts[0].join("\n"));
                 }else{
-                    var code = ["op idiv f @time " + delay, "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
+                    var code = ["op idiv f @time DELAY", "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
                     var at = 5 + n;
+                    for(i = 0; i < n; i++) longest = Math.max(longest, parts[i].length + 1);
                     for(i = 0; i < n; i++){
                         code.push("jump " + at + " always 0 0");
                         at += parts[i].length + 1;
@@ -348,7 +350,9 @@ function programs(images, dh, px, delay){
     }
     split(0, 0, images[0].w, images[0].h);
     if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
-    return out;
+    // кадр должен успеть нарисоваться: логический процессор делает 480 инструкций в секунду
+    var time = Math.max(delay, Math.ceil(longest / 480 * 1000) + 50);
+    return out.map(c => c.replace("@time DELAY", "@time " + time));
 }
 
 // ---------- расстановка блоков ----------
@@ -539,42 +543,42 @@ function place(){
 
 function rebuild(){
     dialog.cont.clear();
-    dialog.cont.pane(t => {
-        t.table(row => {
+    dialog.cont.pane(cons(t => {
+        t.table(cons(row => {
             TYPES.forEach((type, i) => {
                 row.button(type.name, Styles.togglet, () => { opt.type = i; recalc(); })
                     .size(150, 50).pad(3).checked(opt.type == i);
             });
-        }).row();
+        })).row();
 
         if(opt.type == 2){
-            t.table(row => {
+            t.table(cons(row => {
                 row.button("-", () => { opt.tiles = Math.max(2, opt.tiles - 1); recalc(); }).size(50);
                 row.add("Размер: " + opt.tiles).pad(8);
                 row.button("+", () => { opt.tiles = Math.min(16, opt.tiles + 1); recalc(); }).size(50);
-            }).padTop(6).row();
+            })).padTop(6).row();
         }
 
-        t.table(row => {
+        t.table(cons(row => {
             QUALITY.forEach((q, i) => {
                 row.button(q.name, Styles.togglet, () => { opt.quality = i; recalc(); })
                     .size(110, 45).pad(2).checked(opt.quality == i);
             });
-        }).padTop(6).row();
+        })).padTop(6).row();
 
-        t.table(row => {
+        t.table(cons(row => {
             row.button("Вписать", Styles.togglet, () => { opt.fill = false; recalc(); })
                 .size(150, 45).pad(2).checked(!opt.fill);
             row.button("Заполнить", Styles.togglet, () => { opt.fill = true; recalc(); })
                 .size(150, 45).pad(2).checked(opt.fill);
-        }).padTop(6).row();
+        })).padTop(6).row();
 
-        t.table(row => {
+        t.table(cons(row => {
             row.button("Повернуть", () => { opt.rot = (opt.rot + 1) % 4; recalc(); })
                 .size(150, 45).pad(2);
             row.button("Отразить", Styles.togglet, () => { opt.flip = !opt.flip; recalc(); })
                 .size(150, 45).pad(2).checked(opt.flip);
-        }).padTop(2).row();
+        })).padTop(2).row();
 
         t.button("Выбрать файл", Icon.upload, () => choose()).size(260, 55).padTop(8).row();
 
@@ -591,7 +595,7 @@ function rebuild(){
 
             t.button("Создать схему", Icon.ok, () => place()).size(260, 55).padTop(8).row();
         }
-    }).grow();
+    })).grow();
 }
 
 function open(){
