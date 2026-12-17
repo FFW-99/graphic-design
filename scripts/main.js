@@ -3,7 +3,8 @@
 var LB = Packages.mindustry.world.blocks.logic.LogicBlock;
 var Schem = Packages.mindustry.game.Schematic;
 
-var MAX_FRAMES = 20;    // кадров из GIF
+var MAX_FRAMES = 20;    // кадров из GIF и видео
+var VIDEO_SIDE = 256;   // самая длинная сторона кадра видео
 var MAX_LINES = 998;    // строк кода в одном процессоре
 var MAX_PROCS = 600;
 
@@ -28,11 +29,21 @@ var PROCS = [
 
 var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0};
 var sourceId = 0;
+var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
+var CANCEL = "pixel-studio-cancelled";
+var texKey = null;              // для какого расчёта сейчас показаны картинки в окне
 var cache = null;       // последний расчёт кадров и кода: не повторяем, когда меняется только процессор
 var source = null;      // {name, frames: [{w, h, data, delay}]}
 var result = null;      // {schematic, ...}
 var errorText = null;
 var dialog = null, previewTex = null;
+
+// ---------- отмена ----------
+
+// если настройки поменяли, пока шёл расчёт, бросаем его: считать старое незачем
+function check(){
+    if(want != current) throw CANCEL;
+}
 
 // ---------- чтение GIF ----------
 
@@ -223,22 +234,35 @@ function decodeVideo(bytes){
         R.setDataSource(tmp.absolutePath());
         var dur = parseInt(R.extractMetadata(9));      // длительность, мс
         if(!(dur > 0)) throw new Error("Не удалось прочитать видео");
+        var vw = parseInt(R.extractMetadata(18)), vh = parseInt(R.extractMetadata(19));
+        var rot = parseInt(R.extractMetadata(24)) || 0;
+        if(rot == 90 || rot == 270){ var t = vw; vw = vh; vh = t; }
+        // кадры сразу просим маленькими: так декодер работает в разы быстрее
+        var k = Math.min(1, VIDEO_SIDE / Math.max(vw, vh));
+        var w = Math.max(1, Math.round(vw * k)), h = Math.max(1, Math.round(vh * k));
         var n = Math.min(MAX_FRAMES, Math.max(2, Math.floor(dur / 250)));
-        var frames = [];
+        var frames = [], scaled = true;
         for(var i = 0; i < n; i++){
-            var bmp = R.getFrameAtTime(Math.floor(dur * 1000 * i / n), 3);
-            if(bmp == null) continue;
-            var w = bmp.getWidth(), h = bmp.getHeight();
-            var k = Math.min(1, 480 / Math.max(w, h));
-            if(k < 1){
-                bmp = Packages.android.graphics.Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
-                w = bmp.getWidth(); h = bmp.getHeight();
+            var at = Math.floor(dur * 1000 * i / n);
+            var bmp = null;
+            if(scaled){
+                try{
+                    bmp = R.getScaledFrameAtTime(at, 2, w, h);     // Android 8.1 и новее
+                }catch(e){
+                    scaled = false;
+                }
             }
-            var px = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, w * h);
-            bmp.getPixels(px, 0, w, 0, 0, w, h);
-            var data = [];
-            for(var j = 0; j < w * h; j++) data.push(px[j] & 0xFFFFFF);
-            frames.push({w: w, h: h, data: data, delay: Math.round(dur / n)});
+            if(!scaled) bmp = R.getFrameAtTime(at, 2);             // ближайший ключевой кадр, это быстро
+            if(bmp == null) continue;
+            var bw = bmp.getWidth(), bh = bmp.getHeight();
+            if(bw > w * 1.5){
+                bmp = Packages.android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true);
+                bw = w; bh = h;
+            }
+            var px = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, bw * bh);
+            bmp.getPixels(px, 0, bw, 0, 0, bw, bh);
+            // массив Java берём как есть: копировать его в JS по одному числу долго
+            frames.push({w: bw, h: bh, data: px, delay: Math.round(dur / n)});
         }
         if(frames.length == 0) throw new Error("Не удалось достать кадры из видео");
         return frames;
@@ -324,6 +348,7 @@ function scale(frame, dw, dh, px, levels, fill){
 
     var data = frame.data, out = [];
     for(y = 0; y < gh; y++){
+        if((y & 15) == 0) check();
         for(x = 0; x < gw; x++){
             var r = 0, g = 0, b = 0;
             for(var j = 0; j < n; j++){
@@ -333,7 +358,7 @@ function scale(frame, dw, dh, px, levels, fill){
                     var col = xs[x * n + i];
                     if(col < 0) continue;
                     var c = data[row + col];
-                    r += c >> 16; g += (c >> 8) & 255; b += c & 255;
+                    r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255;
                 }
             }
             out.push((q[Math.round(r / cnt)] << 16) | (q[Math.round(g / cnt)] << 8) | q[Math.round(b / cnt)]);
@@ -397,6 +422,7 @@ function programs(images, dh, px, delay){
     var out = [];
     var longest = 0;    // самый длинный кадр среди всех процессоров
     function split(x, y, w, h){
+        check();
         if(out.length > MAX_PROCS) return;
         var parts = [], same = true, total = 0, i;
         var area = w * h;
@@ -517,7 +543,7 @@ function pipes(spots, size){
     return out;
 }
 
-function build(o){
+function build(o, hook){
     var type = TYPES[o.type], q = QUALITY[o.quality];
     var block = Vars.content.block(type.block);
     if(block == null) throw new Error("В этой версии игры нет такого дисплея");
@@ -538,7 +564,7 @@ function build(o){
     }
 
     var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
-    var images, program;
+    var images, program, shown = false;
     if(cache != null && cache.key == key){
         images = cache.images;
         program = cache.program;
@@ -547,9 +573,15 @@ function build(o){
         var sum = 0;
         source.frames.forEach(f => sum += f.delay);
         var delay = Math.max(200, Math.round(sum / source.frames.length));
+        // картинки готовы: сразу показываем их в окне, пока считается код
+        if(hook != null && texKey != key){
+            hook(originalPixmap(frames[0]), previewPixmap(images[0], q.px, dw, dh), key);
+            shown = true;
+        }
         program = programs(images, dh, q.px, delay);
         cache = {key: key, images: images, program: program};
     }
+    if(!shown && hook != null && texKey != key) hook(originalPixmap(frames[0]), previewPixmap(images[0], q.px, dw, dh), key);
     var codes = program.codes;
 
     var wanted = PROCS[o.proc].block;
@@ -607,9 +639,20 @@ function build(o){
 
     var tags = new StringMap();
     tags.put("name", source.name);
+    tags.put("description", "Pixel Studio: " + type.name + " дисплей, " + proc.localizedName + ", процессоров " + codes.length +
+        (images.length > 1 ? ", кадров " + images.length : ""));
+    var schematic = new Schem(tiles, tags, width, height);
+
+    // теги схемы: иконка-гора (картинки и видео), каким дисплеем показывается и на каком процессоре
+    var Iconc = Packages.mindustry.gen.Iconc;
+    var mountain = Iconc.codes.get("terrain", 0);
+    if(mountain > 0) schematic.labels.add(String.fromCharCode(mountain));
+    [block, proc].forEach(b => {
+        if(b.hasEmoji()) schematic.labels.add(String(b.emoji()));
+    });
+
     return {
-        schematic: new Schem(tiles, tags, width, height),
-        origPix: originalPixmap(frames[0]), prevPix: previewPixmap(images[0], q.px, dw, dh), dw: dw, dh: dh,
+        schematic: schematic, bw: bw, bh: bh, dw: dw, dh: dh, px: q.px,
         procs: codes.length, width: width, height: height, frames: images.length,
         proc: proc, hyper: hyper, frameTime: frameTime
     };
@@ -692,36 +735,45 @@ function makeTexture(pix){
     return tex;
 }
 
-function setResult(r){
+// картинки пришли из фонового расчёта: показываем их, пока считается код
+function setImages(origPix, prevPix, key){
     if(origTex != null) origTex.dispose();
     if(prevTex != null) prevTex.dispose();
-    origTex = prevTex = null;
-    result = r;
-    if(r != null){
-        origTex = makeTexture(r.origPix);
-        prevTex = makeTexture(r.prevPix);
-        r.origPix = r.prevPix = null;
-    }
+    origTex = makeTexture(origPix);
+    prevTex = makeTexture(prevPix);
+    texKey = key;
+    result = null;
+    refresh();
 }
 
-// тяжёлая работа идёт в отдельном потоке, окно не зависает;
-// если за это время настройки поменяли, после окончания считаем заново
+// просим пересчитать. Расчёт стартует через треть секунды после последнего нажатия,
+// а если настройки поменяли во время расчёта, он сразу бросается
 function schedule(file){
-    if(file != null) pendingFile = file;
-    if(running){ dirty = true; return; }
-    running = true;
-    dirty = false;
-    var load = pendingFile;
-    pendingFile = null;
-    if(load != null){
+    want++;
+    if(file != null){
+        pendingFile = file;
         opt.rot = 0;
         opt.flip = false;
     }
-    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc};
-    busy = load != null ? "Загружаю файл..." : "Считаю...";
+    busy = file != null ? "Загружаю файл..." : "Считаю...";
     refresh();
+    if(file != null){
+        kick();
+        return;
+    }
+    var mine = want;
+    Time.runTask(18, run(() => { if(mine == want) kick(); }));
+}
 
-    Threads.daemon(run(() => {
+function kick(){
+    if(running || (want == current && pendingFile == null)) return;
+    running = true;
+    current = want;
+    var load = pendingFile;
+    pendingFile = null;
+    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc};
+
+    var thread = Threads.daemon(run(() => {
         var r = null, loadErr = null, buildErr = null;
         try{
             if(load != null) loadFile(load);
@@ -731,30 +783,32 @@ function schedule(file){
         }
         if(loadErr == null && source != null){
             try{
-                r = build(o);
+                check();
+                r = build(o, (op, pp, key) => Core.app.post(run(() => setImages(op, pp, key))));
             }catch(e){
-                buildErr = String(e.message || e);
-                Log.err("[graphic-design] " + e);
+                if(e !== CANCEL){
+                    buildErr = String(e.message || e);
+                    Log.err("[graphic-design] " + e);
+                }
             }
         }
         Core.app.post(run(() => {
             running = false;
-            if(dirty){
-                if(r != null){ r.origPix.dispose(); r.prevPix.dispose(); }
-                schedule(null);
+            if(want != current){      // пока считали, настройки поменялись
+                kick();
                 return;
             }
             busy = null;
             if(loadErr != null){
                 errorText = "Не открылся файл: " + loadErr;
-                if(r != null){ r.origPix.dispose(); r.prevPix.dispose(); }
             }else{
                 errorText = buildErr;
-                setResult(r);
+                result = r;
             }
             refresh();
         }));
     }));
+    thread.setPriority(1);     // расчёт не должен отнимать время у картинки на экране
 }
 
 function choose(){
@@ -779,10 +833,11 @@ function place(){
     }
 }
 
-function choice(row, names, current, w, set){
+function choice(row, names, selected, w, set, hint){
     names.forEach((name, i) => {
-        row.button(name, Styles.togglet, () => { set(i); schedule(null); })
-            .size(w, 46).pad(2).checked(current == i);
+        var cell = row.button(name, Styles.togglet, () => { set(i); schedule(null); })
+            .size(w, 46).pad(2).checked(selected == i);
+        if(hint != null) cell.tooltip(hint);
     });
 }
 
@@ -797,7 +852,7 @@ function refresh(){
 
     // посередине: оригинал, рядом предпросмотр, справа сведения
     c.table(cons(m => {
-        if(result == null){
+        if(origTex == null){
             var hint = busy != null ? busy : (source == null ? "Добавь картинку, GIF, видео или карту" : "");
             m.add(hint).pad(50);
         }else{
@@ -814,40 +869,46 @@ function refresh(){
             m.table(cons(t => {
                 t.defaults().left().width(Math.min(380, W * 0.26)).wrap().padBottom(4);
                 if(busy != null) t.add("[accent]" + busy).row();
-                t.add("Процессоров: " + result.procs + "\nСхема: " + result.width + "x" + result.height +
-                    "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
-                    (result.frames > 1 ? "\nКадр: " + result.frameTime + " мс" : "")).row();
-                t.add(costText(result.schematic)).row();
-                if(result.hyper) t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").row();
-                var banned = Vars.state.isGame() ? bannedText(result.schematic) : null;
-                if(banned != null) t.add("[scarlet]" + banned).row();
-                var lack = missing(result.schematic);
-                if(lack != null) t.add("[scarlet]" + lack).row();
+                if(result != null){
+                    t.add("Процессоров: " + result.procs + "\nСхема: " + result.width + "x" + result.height +
+                        "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
+                        (result.frames > 1 ? "\nКадр: " + result.frameTime + " мс" : "")).row();
+                    t.add(costText(result.schematic)).row();
+                    if(result.procs > 100) t.add("[scarlet]Очень много процессоров! Уменьши качество или размер, иначе стройка будет долгой").row();
+                    if(result.hyper) t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").row();
+                    var banned = Vars.state.isGame() ? bannedText(result.schematic) : null;
+                    if(banned != null) t.add("[scarlet]" + banned).row();
+                    var lack = missing(result.schematic);
+                    if(lack != null) t.add("[scarlet]" + lack).row();
+                }
             })).pad(8).top();
         }
     })).growY().row();
 
     if(errorText != null) c.add("[scarlet]" + errorText).width(Math.min(900, W * 0.7)).wrap().padBottom(4).row();
 
-    // снизу: настройки
+    // снизу: настройки, у каждой строки есть подпись, у кнопок подсказка при удержании
     c.table(cons(t => {
         t.table(cons(row => {
-            choice(row, TYPES.map(x => x.name), opt.type, 120, i => opt.type = i);
+            row.add("Дисплей:").padRight(6);
+            choice(row, TYPES.map(x => x.name), opt.type, 120, i => opt.type = i, "Какой дисплей показывает картинку");
             if(opt.type == 2){
+                var sizeText = result != null ? result.bw + "x" + result.bh + " блоков" : opt.tiles + " блоков";
                 row.button("-", () => { opt.tiles = Math.max(2, opt.tiles - 1); schedule(null); }).size(46).pad(2);
-                row.add("Размер: " + opt.tiles).pad(4);
+                row.add("Размер: " + sizeText).pad(4);
                 row.button("+", () => { opt.tiles = Math.min(16, opt.tiles + 1); schedule(null); }).size(46).pad(2);
             }
-            row.add("  ");
-            choice(row, QUALITY.map(x => x.name), opt.quality, 95, i => opt.quality = i);
+            row.add("   Качество:").padRight(6);
+            choice(row, QUALITY.map(x => x.name), opt.quality, 95, i => opt.quality = i, "Чем выше, тем чётче картинка, но больше процессоров и дольше расчёт");
         })).row();
         t.table(cons(row => {
-            choice(row, ["Вписать", "Заполнить"], opt.fill ? 1 : 0, 115, i => opt.fill = i == 1);
+            row.add("Картинка:").padRight(6);
+            choice(row, ["Вписать", "Заполнить"], opt.fill ? 1 : 0, 115, i => opt.fill = i == 1, "Вписать: картинка целиком. Заполнить: на весь экран, края обрезаются");
             row.button("Повернуть", () => { opt.rot = (opt.rot + 1) % 4; schedule(null); }).size(115, 46).pad(2);
             row.button("Отразить", Styles.togglet, () => { opt.flip = !opt.flip; schedule(null); })
                 .size(115, 46).pad(2).checked(opt.flip);
-            row.add("  Процессор:").pad(4);
-            choice(row, PROCS.map(x => x.name), opt.proc, 85, i => opt.proc = i);
+            row.add("   Процессор:").padRight(6);
+            choice(row, PROCS.map(x => x.name), opt.proc, 85, i => opt.proc = i, "Какой процессор рисует. Лучше процессор, быстрее кадры, но дороже");
         }));
     })).padTop(4);
 }
