@@ -1,4 +1,4 @@
-// Пиксель-студия: картинки, GIF и карты на логических дисплеях
+// Pixel Studio: картинки, GIF и карты на логических дисплеях
 
 var LB = Packages.mindustry.world.blocks.logic.LogicBlock;
 var Schem = Packages.mindustry.game.Schematic;
@@ -810,7 +810,7 @@ function refresh(){
 
 function open(){
     if(dialog == null){
-        dialog = new BaseDialog("Пиксель-студия");
+        dialog = new BaseDialog("Pixel Studio");
         dialog.addCloseButton();
         var b = dialog.buttons.button("Создать схему", Icon.ok, () => place()).size(240, 64);
         b.get().setDisabled(boolp(() => result == null || busy != null));
