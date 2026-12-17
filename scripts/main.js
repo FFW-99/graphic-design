@@ -522,11 +522,23 @@ function build(){
 
 // ---------- ресурсы ----------
 
+// блоки схемы, запрещённые правилами сервера или карты
+function bannedText(schematic){
+    var rules = Vars.state.rules, names = [], seen = {};
+    schematic.tiles.each(t => {
+        if(rules.isBanned(t.block) && !seen[t.block.name]){
+            seen[t.block.name] = true;
+            names.push(t.block.localizedName);
+        }
+    });
+    return names.length == 0 ? null : "Сервер запретил блоки: " + names.join(", ") + ". Схему не построить";
+}
+
 function missing(schematic){
     var st = Vars.state;
     if(!st.isGame() || st.rules.infiniteResources || st.rules.editor) return null;
     var core = Vars.player.team().core();
-    if(core == null) return "Нет ядра";
+    if(core == null) return "Нет ядра у твоей команды";
     var need = schematic.requirements(), lines = [];
     Vars.content.items().each(item => {
         var n = need.get(item), have = core.items.get(item);
@@ -667,6 +679,9 @@ function rebuild(){
             if(result.hyper){
                 t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").width(440).wrap().padTop(6).row();
             }
+
+            var banned = Vars.state.isGame() ? bannedText(result.schematic) : null;
+            if(banned != null) t.add("[scarlet]" + banned).width(440).wrap().padTop(6).row();
 
             var lack = missing(result.schematic);
             if(lack != null) t.add("[scarlet]" + lack).padTop(6).row();
