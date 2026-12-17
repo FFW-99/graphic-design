@@ -27,6 +27,8 @@ var PROCS = [
 ];
 
 var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0};
+var sourceId = 0;
+var cache = null;       // последний расчёт кадров и кода: не повторяем, когда меняется только процессор
 var source = null;      // {name, frames: [{w, h, data, delay}]}
 var result = null;      // {schematic, ...}
 var errorText = null;
@@ -89,6 +91,18 @@ function decodeGif(bytes){
         return out;
     }
 
+    // уменьшенная копия кадра: больше 480 точек по стороне экрану не нужно
+    function shrink(canvas, W, H){
+        var k = Math.max(1, Math.max(W, H) / 480);
+        if(k == 1) return {w: W, h: H, data: canvas.slice()};
+        var nw = Math.max(1, Math.floor(W / k)), nh = Math.max(1, Math.floor(H / k)), out = [];
+        for(var y = 0; y < nh; y++){
+            var row = Math.min(H - 1, Math.floor(y * k)) * W;
+            for(var x = 0; x < nw; x++) out.push(canvas[row + Math.min(W - 1, Math.floor(x * k))]);
+        }
+        return {w: nw, h: nh, data: out};
+    }
+
     p = 6;
     var W = u16(), H = u16(), flags = u8();
     u8(); u8();
@@ -139,7 +153,9 @@ function decodeGif(bytes){
                 canvas[cy * W + x + col] = colors[v];
             }
         }
-        frames.push({w: W, h: H, data: canvas.slice(), delay: delay});
+        var small = shrink(canvas, W, H);
+        small.delay = delay;
+        frames.push(small);
 
         if(disposal == 2){
             for(var a = y; a < Math.min(H, y + h); a++){
@@ -158,7 +174,7 @@ function decodeGif(bytes){
         for(i = 0; i < MAX_FRAMES; i++){
             var from = Math.floor(i * step), to = Math.floor((i + 1) * step), sum = 0;
             for(var k = from; k < to; k++) sum += frames[k].delay;
-            picked.push({w: W, h: H, data: frames[from].data, delay: sum});
+            picked.push({w: frames[from].w, h: frames[from].h, data: frames[from].data, delay: sum});
         }
         frames = picked;
     }
@@ -169,7 +185,7 @@ function decodeGif(bytes){
 
 function fromPixmap(pix){
     var w = pix.width, h = pix.height;
-    var k = Math.max(1, Math.max(w, h) / 640);
+    var k = Math.max(1, Math.max(w, h) / 512);
     var nw = Math.max(1, Math.floor(w / k)), nh = Math.max(1, Math.floor(h / k));
     var data = [];
     for(var y = 0; y < nh; y++){
@@ -254,7 +270,7 @@ function loadFile(file){
         frames = [fromPixmap(pix)];
         pix.dispose();
     }
-    source = {name: String(file.nameWithoutExtension()), frames: frames};
+    source = {id: ++sourceId, name: String(file.nameWithoutExtension()), frames: frames};
 }
 
 // ---------- картинка -> код ----------
@@ -286,23 +302,41 @@ function scale(frame, dw, dh, px, levels, fill){
     var k = fill ? Math.max(kx, ky) : Math.min(kx, ky);
     var ox = (dw - frame.w * k) / 2, oy = (dh - frame.h * k) / 2;
     var step = 255 / (levels - 1);
-    var out = [];
-    for(var y = 0; y < gh; y++){
-        for(var x = 0; x < gw; x++){
+    // сколько проб на клетку по каждой оси: если исходник почти не крупнее экрана, хватит одной
+    var n = 1 / k <= 1.5 ? 1 : (px >= 3 ? 3 : 2), cnt = n * n;
+
+    var q = [], v;
+    for(v = 0; v < 256; v++) q.push(Math.round(Math.round(v / step) * step));
+
+    var xs = [], ys = [], i, x, y;
+    for(x = 0; x < gw; x++){
+        for(i = 0; i < n; i++){
+            var sx = Math.floor(((x + (i + 0.5) / n) * px - ox) / k);
+            xs.push(sx < 0 || sx >= frame.w ? -1 : sx);
+        }
+    }
+    for(y = 0; y < gh; y++){
+        for(i = 0; i < n; i++){
+            var sy = Math.floor(((y + (i + 0.5) / n) * px - oy) / k);
+            ys.push(sy < 0 || sy >= frame.h ? -1 : sy * frame.w);
+        }
+    }
+
+    var data = frame.data, out = [];
+    for(y = 0; y < gh; y++){
+        for(x = 0; x < gw; x++){
             var r = 0, g = 0, b = 0;
-            for(var j = 0; j < 3; j++){
-                for(var i = 0; i < 3; i++){
-                    var sx = Math.floor(((x + (i + 0.5) / 3) * px - ox) / k);
-                    var sy = Math.floor(((y + (j + 0.5) / 3) * px - oy) / k);
-                    if(sx < 0 || sy < 0 || sx >= frame.w || sy >= frame.h) continue;
-                    var c = frame.data[sy * frame.w + sx];
+            for(var j = 0; j < n; j++){
+                var row = ys[y * n + j];
+                if(row < 0) continue;
+                for(i = 0; i < n; i++){
+                    var col = xs[x * n + i];
+                    if(col < 0) continue;
+                    var c = data[row + col];
                     r += c >> 16; g += (c >> 8) & 255; b += c & 255;
                 }
             }
-            r = Math.round(Math.round(r / 9 / step) * step);
-            g = Math.round(Math.round(g / 9 / step) * step);
-            b = Math.round(Math.round(b / 9 / step) * step);
-            out.push((r << 16) | (g << 8) | b);
+            out.push((q[Math.round(r / cnt)] << 16) | (q[Math.round(g / cnt)] << 8) | q[Math.round(b / cnt)]);
         }
     }
     return {w: gw, h: gh, data: out};
@@ -503,11 +537,19 @@ function build(o){
         dw = dh = block.displaySize;
     }
 
-    var images = frames.map(f => scale(f, dw, dh, q.px, q.levels, o.fill));
-    var sum = 0;
-    source.frames.forEach(f => sum += f.delay);
-    var delay = Math.max(200, Math.round(sum / source.frames.length));
-    var program = programs(images, dh, q.px, delay);
+    var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
+    var images, program;
+    if(cache != null && cache.key == key){
+        images = cache.images;
+        program = cache.program;
+    }else{
+        images = frames.map(f => scale(f, dw, dh, q.px, q.levels, o.fill));
+        var sum = 0;
+        source.frames.forEach(f => sum += f.delay);
+        var delay = Math.max(200, Math.round(sum / source.frames.length));
+        program = programs(images, dh, q.px, delay);
+        cache = {key: key, images: images, program: program};
+    }
     var codes = program.codes;
 
     var wanted = PROCS[o.proc].block;
@@ -615,9 +657,9 @@ var busy = null;                 // что сейчас делается, пок
 var running = false, dirty = false, pendingFile = null;
 var origTex = null, prevTex = null;
 
-// картинка кадра, вписанная в 480 пикселей
+// картинка кадра для окна, не больше 300 точек по стороне
 function originalPixmap(frame){
-    var k = Math.min(1, 480 / Math.max(frame.w, frame.h));
+    var k = Math.min(1, 300 / Math.max(frame.w, frame.h));
     var w = Math.max(1, Math.floor(frame.w * k)), h = Math.max(1, Math.floor(frame.h * k));
     var pix = new Pixmap(w, h);
     for(var y = 0; y < h; y++){
@@ -629,13 +671,15 @@ function originalPixmap(frame){
     return pix;
 }
 
-// как картинка будет выглядеть на дисплее
+// как картинка будет выглядеть на дисплее (тоже не больше 300 точек)
 function previewPixmap(img, px, dw, dh){
-    var pix = new Pixmap(dw, dh);
-    for(var y = 0; y < dh; y++){
-        var row = Math.floor(y / px) * img.w;
-        for(var x = 0; x < dw; x++){
-            pix.setRaw(x, y, (img.data[row + Math.floor(x / px)] << 8) | 255);
+    var k = Math.min(1, 300 / Math.max(dw, dh));
+    var w = Math.max(1, Math.floor(dw * k)), h = Math.max(1, Math.floor(dh * k));
+    var pix = new Pixmap(w, h);
+    for(var y = 0; y < h; y++){
+        var row = Math.min(img.h - 1, Math.floor(Math.floor(y / k) / px)) * img.w;
+        for(var x = 0; x < w; x++){
+            pix.setRaw(x, y, (img.data[row + Math.min(img.w - 1, Math.floor(Math.floor(x / k) / px))] << 8) | 255);
         }
     }
     return pix;
@@ -764,8 +808,8 @@ function refresh(){
             })).pad(8);
             m.table(cons(t => {
                 t.add("Так будет на дисплее").padBottom(4).row();
-                var k = side / Math.max(result.dw, result.dh);
-                t.image(new TextureRegionDrawable(new TextureRegion(prevTex))).size(result.dw * k, result.dh * k);
+                var k = side / Math.max(prevTex.width, prevTex.height);
+                t.image(new TextureRegionDrawable(new TextureRegion(prevTex))).size(prevTex.width * k, prevTex.height * k);
             })).pad(8);
             m.table(cons(t => {
                 t.defaults().left().width(Math.min(380, W * 0.26)).wrap().padBottom(4);
