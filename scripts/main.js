@@ -19,7 +19,14 @@ var TYPES = [
     {name: "Бесшовный", block: "tile-logic-display"}
 ];
 
-var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false};
+var PROCS = [
+    {name: "Авто", block: null},
+    {name: "Микро", block: "micro-processor"},
+    {name: "Логич.", block: "logic-processor"},
+    {name: "Гипер", block: "hyper-processor"}
+];
+
+var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0};
 var source = null;      // {name, frames: [{w, h, data, delay}]}
 var result = null;      // {schematic, ...}
 var errorText = null;
@@ -350,9 +357,7 @@ function programs(images, dh, px, delay){
     }
     split(0, 0, images[0].w, images[0].h);
     if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
-    // кадр должен успеть нарисоваться: логический процессор делает 480 инструкций в секунду
-    var time = Math.max(delay, Math.ceil(longest / 480 * 1000) + 50);
-    return out.map(c => c.replace("@time DELAY", "@time " + time));
+    return {codes: out, longest: longest, delay: delay};
 }
 
 // ---------- расстановка блоков ----------
@@ -382,6 +387,49 @@ function places(bw, bh, tiled, proc){
     return list;
 }
 
+// гиперпроцессорам нужна криожидкость: ряды над дисплеем,
+// между каждой парой рядов дорожка из жидкостных маршрутизаторов
+function hyperPlaces(bw, bh, tiled, proc, count){
+    var s = proc.size, range = proc.range / Vars.tilesize;
+    var cols = Math.max(Math.ceil(bw / s), Math.min(20, Math.ceil(Math.sqrt(count * 1.2))));
+    var list = [];
+    for(var k = 0; list.length < count && bh + k * (s * 2 + 1) < 64; k++){
+        var base = bh + k * (s * 2 + 1);
+        for(var half = 0; half < 2; half++){
+            var y = base + half * (s + 1);
+            for(var i = 0; i < cols && list.length < count; i++){
+                var x = i * s;
+                var cx = x + s / 2, cy = y + s / 2;
+                var tx = 0, ty = 0, mx = bw / 2, my = bh / 2, size = bw;
+                if(tiled){
+                    tx = Math.max(0, Math.min(bw - 1, Math.floor(cx)));
+                    ty = bh - 1;
+                    mx = tx + 0.5; my = ty + 0.5; size = 1;
+                }
+                var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
+                if(dist > range + size / 2 - 0.5) continue;
+                list.push({x: x, y: y, tx: tx, ty: ty, lane: base + s});
+            }
+        }
+    }
+    return list;
+}
+
+// маршрутизаторы: колонна слева (x = -1) и дорожки вправо
+function pipes(spots, size){
+    var lanes = {}, first = 1000, last = 0, out = [];
+    spots.forEach(p => {
+        lanes[p.lane] = Math.max(lanes[p.lane] || 0, p.x + size);
+        first = Math.min(first, p.lane);
+        last = Math.max(last, p.lane);
+    });
+    for(var y = first; y <= last; y++) out.push({x: -1, y: y});
+    for(var key in lanes){
+        for(var x = 0; x < lanes[key]; x++) out.push({x: x, y: Number(key)});
+    }
+    return out;
+}
+
 function build(){
     var type = TYPES[opt.type], q = QUALITY[opt.quality];
     var block = Vars.content.block(type.block);
@@ -406,21 +454,33 @@ function build(){
     var sum = 0;
     source.frames.forEach(f => sum += f.delay);
     var delay = Math.max(200, Math.round(sum / source.frames.length));
-    var codes = programs(images, dh, q.px, delay);
+    var program = programs(images, dh, q.px, delay);
+    var codes = program.codes;
 
-    var proc = Vars.content.block("micro-processor");
-    var spots = places(bw, bh, tiled, proc);
-    if(images.length > 1 || spots.length < codes.length){
+    var wanted = PROCS[opt.proc].block;
+    var proc = Vars.content.block(wanted || "micro-processor");
+    var hyper = wanted == "hyper-processor";
+    var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
+    if(wanted == null && (images.length > 1 || spots.length < codes.length)){
         proc = Vars.content.block("logic-processor");
         spots = places(bw, bh, tiled, proc);
     }
-    if(spots.length < codes.length) throw new Error("Процессоры не помещаются: нужно " + codes.length + ", мест " + spots.length + ". Уменьши качество");
+    if(spots.length < codes.length) throw new Error("Процессоры не помещаются: нужно " + codes.length + ", мест " + spots.length + ". Уменьши качество или выбери другой процессор");
     spots = spots.slice(0, codes.length);
+    var water = hyper ? pipes(spots, proc.size) : [];
+
+    // кадр должен успеть нарисоваться на выбранном процессоре
+    var speed = proc.instructionsPerTick * 60;
+    var frameTime = Math.max(program.delay, Math.ceil(program.longest / speed * 1000) + 50);
+    codes = codes.map(c => c.replace("@time DELAY", "@time " + frameTime));
 
     var minX = 0, minY = 0, maxX = bw, maxY = bh;
     spots.forEach(s => {
         minX = Math.min(minX, s.x); minY = Math.min(minY, s.y);
         maxX = Math.max(maxX, s.x + proc.size); maxY = Math.max(maxY, s.y + proc.size);
+    });
+    water.forEach(w => {
+        minX = Math.min(minX, w.x); maxX = Math.max(maxX, w.x + 1); maxY = Math.max(maxY, w.y + 1);
     });
     var width = maxX - minX, height = maxY - minY;
     if(width > 64 || height > 64) throw new Error("Схема больше 64x64. Уменьши качество или размер");
@@ -445,12 +505,18 @@ function build(){
         tiles.add(new Schem.Stile(proc, px, py, LB.compress(codes[i], links), 0));
     }
 
+    if(water.length > 0){
+        var router = Vars.content.block("liquid-router");
+        water.forEach(w => tiles.add(new Schem.Stile(router, w.x - minX, w.y - minY, null, 0)));
+    }
+
     var tags = new StringMap();
     tags.put("name", source.name);
     return {
         schematic: new Schem(tiles, tags, width, height),
         image: images[0], px: q.px, dw: dw, dh: dh,
-        procs: codes.length, width: width, height: height, frames: images.length
+        procs: codes.length, width: width, height: height, frames: images.length,
+        proc: proc, hyper: hyper, frameTime: frameTime
     };
 }
 
@@ -580,6 +646,14 @@ function rebuild(){
                 .size(150, 45).pad(2).checked(opt.flip);
         })).padTop(2).row();
 
+        t.add("Процессор").padTop(6).row();
+        t.table(cons(row => {
+            PROCS.forEach((p, i) => {
+                row.button(p.name, Styles.togglet, () => { opt.proc = i; recalc(); })
+                    .size(110, 45).pad(2).checked(opt.proc == i);
+            });
+        })).row();
+
         t.button("Выбрать файл", Icon.upload, () => choose()).size(260, 55).padTop(8).row();
 
         if(errorText != null) t.add("[scarlet]" + errorText).width(440).wrap().padTop(8).row();
@@ -588,7 +662,11 @@ function rebuild(){
             var k = 300 / Math.max(result.dw, result.dh);
             t.image(preview()).size(result.dw * k, result.dh * k).padTop(8).row();
             t.add("Процессоров: " + result.procs + "   Размер: " + result.width + "x" + result.height + "   Кадров: " + result.frames).padTop(6).row();
+            t.add("Ставятся: " + result.proc.localizedName + (result.frames > 1 ? "   Кадр: " + result.frameTime + " мс" : "")).padTop(4).row();
             t.add(costText(result.schematic)).width(440).wrap().padTop(4).row();
+            if(result.hyper){
+                t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").width(440).wrap().padTop(6).row();
+            }
 
             var lack = missing(result.schematic);
             if(lack != null) t.add("[scarlet]" + lack).padTop(6).row();
