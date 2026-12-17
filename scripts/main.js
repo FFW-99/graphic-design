@@ -169,7 +169,7 @@ function decodeGif(bytes){
 
 function fromPixmap(pix){
     var w = pix.width, h = pix.height;
-    var k = Math.max(1, Math.max(w, h) / 1000);
+    var k = Math.max(1, Math.max(w, h) / 640);
     var nw = Math.max(1, Math.floor(w / k)), nh = Math.max(1, Math.floor(h / k));
     var data = [];
     for(var y = 0; y < nh; y++){
@@ -183,25 +183,78 @@ function fromPixmap(pix){
     return {w: nw, h: nh, data: data, delay: 100};
 }
 
+// формат по первым байтам: на Android у файлов из галереи нет расширения
+function sniff(b){
+    function at(i){ return i < b.length ? b[i] & 255 : -1; }
+    if(at(0) == 71 && at(1) == 73 && at(2) == 70) return "gif";
+    if(at(0) == 77 && at(1) == 83 && at(2) == 65 && at(3) == 86) return "msav";
+    if(at(4) == 102 && at(5) == 116 && at(6) == 121 && at(7) == 112) return "video";
+    if(at(0) == 0x1A && at(1) == 0x45 && at(2) == 0xDF && at(3) == 0xA3) return "video";
+    return "image";
+}
+
+// видео: кадры достаются системой Android (на других системах не работает)
+function decodeVideo(bytes){
+    var R;
+    try{
+        R = new Packages.android.media.MediaMetadataRetriever();
+    }catch(e){
+        throw new Error("Видео открывается только на Android. Сделай из него GIF");
+    }
+    var tmp = Vars.tmpDirectory.child("pixel-studio-video");
+    tmp.writeBytes(bytes, false);
+    try{
+        R.setDataSource(tmp.absolutePath());
+        var dur = parseInt(R.extractMetadata(9));      // длительность, мс
+        if(!(dur > 0)) throw new Error("Не удалось прочитать видео");
+        var n = Math.min(MAX_FRAMES, Math.max(2, Math.floor(dur / 250)));
+        var frames = [];
+        for(var i = 0; i < n; i++){
+            var bmp = R.getFrameAtTime(Math.floor(dur * 1000 * i / n), 3);
+            if(bmp == null) continue;
+            var w = bmp.getWidth(), h = bmp.getHeight();
+            var k = Math.min(1, 480 / Math.max(w, h));
+            if(k < 1){
+                bmp = Packages.android.graphics.Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
+                w = bmp.getWidth(); h = bmp.getHeight();
+            }
+            var px = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, w * h);
+            bmp.getPixels(px, 0, w, 0, 0, w, h);
+            var data = [];
+            for(var j = 0; j < w * h; j++) data.push(px[j] & 0xFFFFFF);
+            frames.push({w: w, h: h, data: data, delay: Math.round(dur / n)});
+        }
+        if(frames.length == 0) throw new Error("Не удалось достать кадры из видео");
+        return frames;
+    }finally{
+        try{ R.release(); }catch(e){}
+        tmp.delete();
+    }
+}
+
 function loadFile(file){
-    var ext = String(file.extension()).toLowerCase();
-    var frames;
-    if(ext == "gif"){
-        frames = decodeGif(file.readBytes());
+    var bytes = file.readBytes();
+    var kind = sniff(bytes);
+    var frames, pix;
+    if(kind == "gif"){
+        frames = decodeGif(bytes);
+    }else if(kind == "video"){
+        frames = decodeVideo(bytes);
+    }else if(kind == "msav"){
+        var MapIO = Packages.mindustry.io.MapIO;
+        pix = MapIO.generatePreview(MapIO.createMap(file, true));
+        frames = [fromPixmap(pix)];
+        pix.dispose();
     }else{
-        var pix;
-        if(ext == "msav"){
-            var MapIO = Packages.mindustry.io.MapIO;
-            pix = MapIO.generatePreview(MapIO.createMap(file, true));
-        }else{
-            pix = new Pixmap(file);
+        try{
+            pix = new Pixmap(bytes, 0, bytes.length);
+        }catch(e){
+            throw new Error("такой формат не поддерживается. Подходят PNG, JPG, BMP, GIF, MP4 и карты .msav");
         }
         frames = [fromPixmap(pix)];
         pix.dispose();
     }
     source = {name: String(file.nameWithoutExtension()), frames: frames};
-    opt.rot = 0;
-    opt.flip = false;
 }
 
 // ---------- картинка -> код ----------
@@ -430,19 +483,19 @@ function pipes(spots, size){
     return out;
 }
 
-function build(){
-    var type = TYPES[opt.type], q = QUALITY[opt.quality];
+function build(o){
+    var type = TYPES[o.type], q = QUALITY[o.quality];
     var block = Vars.content.block(type.block);
     if(block == null) throw new Error("В этой версии игры нет такого дисплея");
-    var tiled = opt.type == 2;
-    var frames = source.frames.map(f => turn(f, opt.rot, opt.flip));
+    var tiled = o.type == 2;
+    var frames = source.frames.map(f => turn(f, o.rot, o.flip));
     var first = frames[0];
 
     var bw, bh, dw, dh;
     if(tiled){
         var aspect = first.w / first.h;
-        bw = aspect >= 1 ? opt.tiles : Math.max(2, Math.round(opt.tiles * aspect));
-        bh = aspect >= 1 ? Math.max(2, Math.round(opt.tiles / aspect)) : opt.tiles;
+        bw = aspect >= 1 ? o.tiles : Math.max(2, Math.round(o.tiles * aspect));
+        bh = aspect >= 1 ? Math.max(2, Math.round(o.tiles / aspect)) : o.tiles;
         dw = 32 * bw - 12;
         dh = 32 * bh - 12;
     }else{
@@ -450,14 +503,14 @@ function build(){
         dw = dh = block.displaySize;
     }
 
-    var images = frames.map(f => scale(f, dw, dh, q.px, q.levels, opt.fill));
+    var images = frames.map(f => scale(f, dw, dh, q.px, q.levels, o.fill));
     var sum = 0;
     source.frames.forEach(f => sum += f.delay);
     var delay = Math.max(200, Math.round(sum / source.frames.length));
     var program = programs(images, dh, q.px, delay);
     var codes = program.codes;
 
-    var wanted = PROCS[opt.proc].block;
+    var wanted = PROCS[o.proc].block;
     var proc = Vars.content.block(wanted || "micro-processor");
     var hyper = wanted == "hyper-processor";
     var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
@@ -514,7 +567,7 @@ function build(){
     tags.put("name", source.name);
     return {
         schematic: new Schem(tiles, tags, width, height),
-        image: images[0], px: q.px, dw: dw, dh: dh,
+        origPix: originalPixmap(frames[0]), prevPix: previewPixmap(images[0], q.px, dw, dh), dw: dw, dh: dh,
         procs: codes.length, width: width, height: height, frames: images.length,
         proc: proc, hyper: hyper, frameTime: frameTime
     };
@@ -558,52 +611,115 @@ function costText(schematic){
 
 // ---------- окно ----------
 
-function preview(){
-    var img = result.image;
-    var pix = new Pixmap(result.dw, result.dh);
-    for(var y = 0; y < result.dh; y++){
-        for(var x = 0; x < result.dw; x++){
-            var c = img.data[Math.floor(y / result.px) * img.w + Math.floor(x / result.px)];
-            pix.setRaw(x, y, (c << 8) | 255);
+var busy = null;                 // что сейчас делается, пока считаем в фоне
+var running = false, dirty = false, pendingFile = null;
+var origTex = null, prevTex = null;
+
+// картинка кадра, вписанная в 480 пикселей
+function originalPixmap(frame){
+    var k = Math.min(1, 480 / Math.max(frame.w, frame.h));
+    var w = Math.max(1, Math.floor(frame.w * k)), h = Math.max(1, Math.floor(frame.h * k));
+    var pix = new Pixmap(w, h);
+    for(var y = 0; y < h; y++){
+        var row = Math.min(frame.h - 1, Math.floor(y / k)) * frame.w;
+        for(var x = 0; x < w; x++){
+            pix.setRaw(x, y, (frame.data[row + Math.min(frame.w - 1, Math.floor(x / k))] << 8) | 255);
         }
     }
-    if(previewTex != null) previewTex.dispose();
-    previewTex = new Texture(pix);
-    pix.dispose();
-    return new TextureRegionDrawable(new TextureRegion(previewTex));
+    return pix;
 }
 
-function recalc(){
-    result = null;
-    errorText = null;
-    if(source != null){
-        try{
-            result = build();
-        }catch(e){
-            errorText = String(e.message || e);
-            Log.err("[graphic-design] " + e);
+// как картинка будет выглядеть на дисплее
+function previewPixmap(img, px, dw, dh){
+    var pix = new Pixmap(dw, dh);
+    for(var y = 0; y < dh; y++){
+        var row = Math.floor(y / px) * img.w;
+        for(var x = 0; x < dw; x++){
+            pix.setRaw(x, y, (img.data[row + Math.floor(x / px)] << 8) | 255);
         }
     }
-    rebuild();
+    return pix;
+}
+
+function makeTexture(pix){
+    var tex = new Texture(pix);
+    tex.setFilter(Texture.TextureFilter.nearest);
+    pix.dispose();
+    return tex;
+}
+
+function setResult(r){
+    if(origTex != null) origTex.dispose();
+    if(prevTex != null) prevTex.dispose();
+    origTex = prevTex = null;
+    result = r;
+    if(r != null){
+        origTex = makeTexture(r.origPix);
+        prevTex = makeTexture(r.prevPix);
+        r.origPix = r.prevPix = null;
+    }
+}
+
+// тяжёлая работа идёт в отдельном потоке, окно не зависает;
+// если за это время настройки поменяли, после окончания считаем заново
+function schedule(file){
+    if(file != null) pendingFile = file;
+    if(running){ dirty = true; return; }
+    running = true;
+    dirty = false;
+    var load = pendingFile;
+    pendingFile = null;
+    if(load != null){
+        opt.rot = 0;
+        opt.flip = false;
+    }
+    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc};
+    busy = load != null ? "Загружаю файл..." : "Считаю...";
+    refresh();
+
+    Threads.daemon(run(() => {
+        var r = null, loadErr = null, buildErr = null;
+        try{
+            if(load != null) loadFile(load);
+        }catch(e){
+            loadErr = String(e.message || e);
+            Log.err("[graphic-design] " + e);
+        }
+        if(loadErr == null && source != null){
+            try{
+                r = build(o);
+            }catch(e){
+                buildErr = String(e.message || e);
+                Log.err("[graphic-design] " + e);
+            }
+        }
+        Core.app.post(run(() => {
+            running = false;
+            if(dirty){
+                if(r != null){ r.origPix.dispose(); r.prevPix.dispose(); }
+                schedule(null);
+                return;
+            }
+            busy = null;
+            if(loadErr != null){
+                errorText = "Не открылся файл: " + loadErr;
+                if(r != null){ r.origPix.dispose(); r.prevPix.dispose(); }
+            }else{
+                errorText = buildErr;
+                setResult(r);
+            }
+            refresh();
+        }));
+    }));
 }
 
 function choose(){
-    var done = file => Core.app.post(() => {
-        try{
-            loadFile(file);
-            recalc();
-        }catch(e){
-            source = null;
-            result = null;
-            errorText = "Не открылся файл: " + (e.message || e);
-            rebuild();
-        }
-    });
+    var done = file => Core.app.post(run(() => schedule(file)));
     var p = Vars.platform;
     if(typeof p.showMultiFileChooser === "function"){
-        p.showMultiFileChooser(done, "png", "jpg", "jpeg", "bmp", "gif", "msav");
+        p.showMultiFileChooser(done, "png", "jpg", "jpeg", "bmp", "gif", "mp4", "webm", "msav");
     }else{
-        Packages.mindustry.ui.FileChooser.open("png", "jpg", "jpeg", "bmp", "gif", "msav").submit(done);
+        Packages.mindustry.ui.FileChooser.open("png", "jpg", "jpeg", "bmp", "gif", "mp4", "webm", "msav").submit(done);
     }
 }
 
@@ -619,84 +735,87 @@ function place(){
     }
 }
 
-function rebuild(){
-    dialog.cont.clear();
-    dialog.cont.pane(cons(t => {
-        t.table(cons(row => {
-            TYPES.forEach((type, i) => {
-                row.button(type.name, Styles.togglet, () => { opt.type = i; recalc(); })
-                    .size(150, 50).pad(3).checked(opt.type == i);
-            });
-        })).row();
+function choice(row, names, current, w, set){
+    names.forEach((name, i) => {
+        row.button(name, Styles.togglet, () => { set(i); schedule(null); })
+            .size(w, 46).pad(2).checked(current == i);
+    });
+}
 
-        if(opt.type == 2){
-            t.table(cons(row => {
-                row.button("-", () => { opt.tiles = Math.max(2, opt.tiles - 1); recalc(); }).size(50);
-                row.add("Размер: " + opt.tiles).pad(8);
-                row.button("+", () => { opt.tiles = Math.min(16, opt.tiles + 1); recalc(); }).size(50);
-            })).padTop(6).row();
+function refresh(){
+    var c = dialog.cont;
+    c.clear();
+    var W = Core.graphics.getWidth(), H = Core.graphics.getHeight();
+    var side = Math.max(160, Math.min(H * 0.40, W * 0.30));
+
+    // сверху: добавить файл
+    c.button("Добавить файл", Icon.upload, () => choose()).size(320, 56).padBottom(6).row();
+
+    // посередине: оригинал, рядом предпросмотр, справа сведения
+    c.table(cons(m => {
+        if(result == null){
+            var hint = busy != null ? busy : (source == null ? "Добавь картинку, GIF, видео или карту" : "");
+            m.add(hint).pad(50);
+        }else{
+            m.table(cons(t => {
+                t.add("Оригинал").padBottom(4).row();
+                var k = side / Math.max(origTex.width, origTex.height);
+                t.image(new TextureRegionDrawable(new TextureRegion(origTex))).size(origTex.width * k, origTex.height * k);
+            })).pad(8);
+            m.table(cons(t => {
+                t.add("Так будет на дисплее").padBottom(4).row();
+                var k = side / Math.max(result.dw, result.dh);
+                t.image(new TextureRegionDrawable(new TextureRegion(prevTex))).size(result.dw * k, result.dh * k);
+            })).pad(8);
+            m.table(cons(t => {
+                t.defaults().left().width(Math.min(380, W * 0.26)).wrap().padBottom(4);
+                if(busy != null) t.add("[accent]" + busy).row();
+                t.add("Процессоров: " + result.procs + "\nСхема: " + result.width + "x" + result.height +
+                    "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
+                    (result.frames > 1 ? "\nКадр: " + result.frameTime + " мс" : "")).row();
+                t.add(costText(result.schematic)).row();
+                if(result.hyper) t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").row();
+                var banned = Vars.state.isGame() ? bannedText(result.schematic) : null;
+                if(banned != null) t.add("[scarlet]" + banned).row();
+                var lack = missing(result.schematic);
+                if(lack != null) t.add("[scarlet]" + lack).row();
+            })).pad(8).top();
         }
+    })).growY().row();
 
+    if(errorText != null) c.add("[scarlet]" + errorText).width(Math.min(900, W * 0.7)).wrap().padBottom(4).row();
+
+    // снизу: настройки
+    c.table(cons(t => {
         t.table(cons(row => {
-            QUALITY.forEach((q, i) => {
-                row.button(q.name, Styles.togglet, () => { opt.quality = i; recalc(); })
-                    .size(110, 45).pad(2).checked(opt.quality == i);
-            });
-        })).padTop(6).row();
-
-        t.table(cons(row => {
-            row.button("Вписать", Styles.togglet, () => { opt.fill = false; recalc(); })
-                .size(150, 45).pad(2).checked(!opt.fill);
-            row.button("Заполнить", Styles.togglet, () => { opt.fill = true; recalc(); })
-                .size(150, 45).pad(2).checked(opt.fill);
-        })).padTop(6).row();
-
-        t.table(cons(row => {
-            row.button("Повернуть", () => { opt.rot = (opt.rot + 1) % 4; recalc(); })
-                .size(150, 45).pad(2);
-            row.button("Отразить", Styles.togglet, () => { opt.flip = !opt.flip; recalc(); })
-                .size(150, 45).pad(2).checked(opt.flip);
-        })).padTop(2).row();
-
-        t.add("Процессор").padTop(6).row();
-        t.table(cons(row => {
-            PROCS.forEach((p, i) => {
-                row.button(p.name, Styles.togglet, () => { opt.proc = i; recalc(); })
-                    .size(110, 45).pad(2).checked(opt.proc == i);
-            });
-        })).row();
-
-        t.button("Выбрать файл", Icon.upload, () => choose()).size(260, 55).padTop(8).row();
-
-        if(errorText != null) t.add("[scarlet]" + errorText).width(440).wrap().padTop(8).row();
-
-        if(result != null){
-            var k = 300 / Math.max(result.dw, result.dh);
-            t.image(preview()).size(result.dw * k, result.dh * k).padTop(8).row();
-            t.add("Процессоров: " + result.procs + "   Размер: " + result.width + "x" + result.height + "   Кадров: " + result.frames).padTop(6).row();
-            t.add("Ставятся: " + result.proc.localizedName + (result.frames > 1 ? "   Кадр: " + result.frameTime + " мс" : "")).padTop(4).row();
-            t.add(costText(result.schematic)).width(440).wrap().padTop(4).row();
-            if(result.hyper){
-                t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").width(440).wrap().padTop(6).row();
+            choice(row, TYPES.map(x => x.name), opt.type, 120, i => opt.type = i);
+            if(opt.type == 2){
+                row.button("-", () => { opt.tiles = Math.max(2, opt.tiles - 1); schedule(null); }).size(46).pad(2);
+                row.add("Размер: " + opt.tiles).pad(4);
+                row.button("+", () => { opt.tiles = Math.min(16, opt.tiles + 1); schedule(null); }).size(46).pad(2);
             }
-
-            var banned = Vars.state.isGame() ? bannedText(result.schematic) : null;
-            if(banned != null) t.add("[scarlet]" + banned).width(440).wrap().padTop(6).row();
-
-            var lack = missing(result.schematic);
-            if(lack != null) t.add("[scarlet]" + lack).padTop(6).row();
-
-            t.button("Создать схему", Icon.ok, () => place()).size(260, 55).padTop(8).row();
-        }
-    })).grow();
+            row.add("  ");
+            choice(row, QUALITY.map(x => x.name), opt.quality, 95, i => opt.quality = i);
+        })).row();
+        t.table(cons(row => {
+            choice(row, ["Вписать", "Заполнить"], opt.fill ? 1 : 0, 115, i => opt.fill = i == 1);
+            row.button("Повернуть", () => { opt.rot = (opt.rot + 1) % 4; schedule(null); }).size(115, 46).pad(2);
+            row.button("Отразить", Styles.togglet, () => { opt.flip = !opt.flip; schedule(null); })
+                .size(115, 46).pad(2).checked(opt.flip);
+            row.add("  Процессор:").pad(4);
+            choice(row, PROCS.map(x => x.name), opt.proc, 85, i => opt.proc = i);
+        }));
+    })).padTop(4);
 }
 
 function open(){
     if(dialog == null){
         dialog = new BaseDialog("Пиксель-студия");
         dialog.addCloseButton();
+        var b = dialog.buttons.button("Создать схему", Icon.ok, () => place()).size(240, 64);
+        b.get().setDisabled(boolp(() => result == null || busy != null));
     }
-    rebuild();
+    refresh();
     dialog.show();
 }
 
