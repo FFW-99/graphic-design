@@ -5,6 +5,11 @@ var Schem = Packages.mindustry.game.Schematic;
 
 var MAX_FRAMES = 20;    // кадров из GIF и видео
 var VIDEO_SIDE = 256;   // самая длинная сторона кадра видео
+// дисплей принимает не больше 1024 команд за кадр, остальные теряются,
+// поэтому рисуем порциями и перед каждой ждём, пока в очереди дисплея появится место
+var CHUNK = 120;        // команд в одной порции (буфер процессора вмещает 256)
+var WAIT_LEVEL = 750;   // порцию отправляем, только когда в очереди дисплея не больше этого
+var DISPLAY_RATE = 400; // сколько команд в тик дисплей осиливает на деле
 var MAX_LINES = 998;    // строк кода в одном процессоре
 var MAX_PROCS = 600;
 
@@ -396,12 +401,20 @@ function rects(img, x0, y0, w, h){
     return list;
 }
 
+function flushLines(lines){
+    lines.push("sensor b display1 @bufferSize");
+    lines.push("op greaterThan w b " + WAIT_LEVEL);
+    lines.push("op mul w w 4");
+    lines.push("op sub @counter @counter w");     // очередь полна: возвращаемся к sensor и ждём
+    lines.push("drawflush display1");
+}
+
 function drawLines(list, dh, px){
     var lines = [], n = 0, last = -1;
     for(var i = 0; i < list.length; i++){
         var r = list[i];
-        if(n >= 200){
-            lines.push("drawflush display1");
+        if(n >= CHUNK){
+            flushLines(lines);
             n = 0;
             last = -1;
         }
@@ -413,7 +426,7 @@ function drawLines(list, dh, px){
         lines.push("draw rect " + (r.x * px) + " " + (dh - (r.y + r.h) * px) + " " + (r.w * px) + " " + (r.h * px) + " 0 0");
         n++;
     }
-    lines.push("drawflush display1");
+    flushLines(lines);
     return lines;
 }
 
@@ -421,6 +434,9 @@ function drawLines(list, dh, px){
 function programs(images, dh, px, delay){
     var out = [];
     var longest = 0;    // самый длинный кадр среди всех процессоров
+    var maxStatic = 0;  // самая длинная неподвижная часть
+    var frameLines = []; // сколько команд суммарно у всех процессоров на каждый кадр
+    for(var fi = 0; fi < images.length; fi++) frameLines.push(0);
     function split(x, y, w, h){
         check();
         if(out.length > MAX_PROCS) return;
@@ -438,8 +454,12 @@ function programs(images, dh, px, delay){
 
             if(total <= MAX_LINES){
                 if(n == 1){
-                    out.push(parts[0].join("\n"));
+                    // картинка здесь не меняется: рисуем один раз и останавливаемся,
+                    // иначе процессор гонял бы одни и те же команды без конца
+                    maxStatic = Math.max(maxStatic, parts[0].length + 1);
+                    out.push(parts[0].join("\n") + "\nstop");
                 }else{
+                    for(i = 0; i < n; i++) frameLines[i] += parts[i].length;
                     var code = ["op idiv f @time DELAY", "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
                     var at = 5 + n;
                     for(i = 0; i < n; i++) longest = Math.max(longest, parts[i].length + 1);
@@ -470,7 +490,7 @@ function programs(images, dh, px, delay){
     }
     split(0, 0, images[0].w, images[0].h);
     if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
-    return {codes: out, longest: longest, delay: delay};
+    return {codes: out, longest: longest, maxStatic: maxStatic, busiest: Math.max.apply(null, frameLines), delay: delay};
 }
 
 // ---------- расстановка блоков ----------
@@ -588,7 +608,9 @@ function build(o, hook){
     var proc = Vars.content.block(wanted || "micro-processor");
     var hyper = wanted == "hyper-processor";
     var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
-    if(wanted == null && (images.length > 1 || spots.length < codes.length)){
+    // микропроцессор делает 2 команды в тик: на длинной программе картинка рисовалась бы секундами
+    var slow = Math.max(program.longest, program.maxStatic) > 300;
+    if(wanted == null && (images.length > 1 || slow || spots.length < codes.length)){
         proc = Vars.content.block("logic-processor");
         spots = places(bw, bh, tiled, proc);
     }
@@ -596,9 +618,9 @@ function build(o, hook){
     spots = spots.slice(0, codes.length);
     var water = hyper ? pipes(spots, proc.size) : [];
 
-    // кадр должен успеть нарисоваться на выбранном процессоре
-    var speed = proc.instructionsPerTick * 60;
-    var frameTime = Math.max(program.delay, Math.ceil(program.longest / speed * 1000) + 50);
+    // кадр должен успеть нарисоваться: упираемся либо в скорость процессора, либо в дисплей
+    var ticks = Math.max(program.longest / proc.instructionsPerTick, program.busiest / DISPLAY_RATE);
+    var frameTime = Math.max(program.delay, Math.ceil(ticks * 1000 / 60) + 50);
     codes = codes.map(c => c.replace("@time DELAY", "@time " + frameTime));
 
     var minX = 0, minY = 0, maxX = bw, maxY = bh;
