@@ -12,6 +12,8 @@ var CHUNK = 120;        // команд в одной порции (буфер �
 var WAIT_LEVEL = 750;   // порцию отправляем, только когда в очереди дисплея не больше этого
 var DISPLAY_RATE = 500;  // команд за тик, которые дисплей успевает нарисовать (на телефоне кадров бывает меньше 60)
 var DRAW_SECONDS = 1.5;  // за сколько секунд должна дорисоваться неподвижная картинка
+var ATOMIC_LIMIT = 900; // сколько команд за кадр можно отправить в дисплей разом, чтобы кадр сменился целиком
+var ATOMIC_PART = 250;  // команд в буфере процессора до отправки (в игре лимит 256)
 var MAX_LINES = 998;    // строк кода в одном процессоре
 var MAX_PROCS = 600;
 
@@ -421,6 +423,29 @@ function lineCount(list){
     return lines + 5;
 }
 
+// только цвета и прямоугольники, без отправки на дисплей
+function rawLines(list, dh, px){
+    var lines = [], last = -1;
+    for(var i = 0; i < list.length; i++){
+        var r = list[i];
+        if(r.c != last){
+            last = r.c;
+            lines.push("draw color " + (r.c >> 16) + " " + ((r.c >> 8) & 255) + " " + (r.c & 255) + " 255 0 0");
+        }
+        lines.push("draw rect " + (r.x * px) + " " + (dh - (r.y + r.h) * px) + " " + (r.w * px) + " " + (r.h * px) + " 0 0");
+    }
+    return lines;
+}
+
+function rawCount(list){
+    var n = 0, last = -1;
+    for(var i = 0; i < list.length; i++){
+        if(list[i].c != last){ last = list[i].c; n++; }
+        n++;
+    }
+    return n;
+}
+
 function flushLines(lines){
     lines.push("sensor b display1 @bufferSize");
     lines.push("op greaterThan w b " + WAIT_LEVEL);
@@ -489,7 +514,7 @@ function staticPrograms(list, dh, px, cap){
 
 // видео и GIF: экран делится на области, у каждой процессора свой набор кадров.
 // lists[i] - прямоугольники кадра i, cap - сколько строк на кадр, staticCap - для области, где ничего не меняется
-function videoPrograms(lists, dh, px, cap, staticCap, W, H){
+function videoPrograms(lists, dh, px, cap, staticCap, W, H, atomic){
     var out = [], n = lists.length, busiest = new Array(n), longest = 0, maxStatic = 0, i;
     for(i = 0; i < n; i++) busiest[i] = 0;
     function split(x, y, w, h, ls){
@@ -497,14 +522,14 @@ function videoPrograms(lists, dh, px, cap, staticCap, W, H){
         if(out.length > MAX_PROCS) return;
         var counts = [], any = false, same = true;
         for(i = 0; i < n; i++){
-            counts.push(ls[i].length == 0 ? 0 : lineCount(ls[i]));
+            counts.push(ls[i].length == 0 ? 0 : (atomic ? rawCount(ls[i]) : lineCount(ls[i])));
             if(ls[i].length > 0) any = true;
             if(i > 0 && same && !sameList(ls[i], ls[0])) same = false;
         }
         if(!any) return;
         var total = 0, worst = 0;
         for(i = 0; i < n; i++){ total += counts[i] + 1; worst = Math.max(worst, counts[i]); }
-        total += 5 + n;
+        total += (atomic ? 10 : 5) + n;
         if(same){
             if(counts[0] + 1 <= staticCap){
                 var part = drawLines(ls[0], dh, px);
@@ -515,9 +540,25 @@ function videoPrograms(lists, dh, px, cap, staticCap, W, H){
         }else if(worst <= cap && total <= MAX_LINES){
             var parts = [];
             for(i = 0; i < n; i++){
-                parts.push(ls[i].length == 0 ? [] : drawLines(ls[i], dh, px));
+                parts.push(ls[i].length == 0 ? [] : (atomic ? rawLines(ls[i], dh, px) : drawLines(ls[i], dh, px)));
                 busiest[i] += parts[i].length;
                 longest = Math.max(longest, parts[i].length + 1);
+            }
+            if(atomic){
+                // сначала готовим следующий кадр в буфере, а в нужный момент все процессоры отправляют его разом
+                var wait = 5 + n, pos = wait + 5;
+                var ac = ["op idiv last @time DELAY", "op sub last last 1", "op add g last 1", "op mod g g " + n, "op add @counter @counter g"];
+                for(i = 0; i < n; i++){
+                    ac.push("jump " + pos + " always 0 0");
+                    pos += parts[i].length + 1;
+                }
+                ac.push("op idiv f @time DELAY", "jump " + wait + " equal f last", "drawflush display1", "set last f", "jump 2 always 0 0");
+                for(i = 0; i < n; i++){
+                    ac = ac.concat(parts[i]);
+                    ac.push("jump " + wait + " always 0 0");
+                }
+                out.push(ac.join("\n"));
+                return;
             }
             var code = ["op idiv f @time DELAY", "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
             var at = 5 + n;
@@ -574,7 +615,7 @@ function places(bw, bh, tiled, proc){
                 mx = tx + 0.5; my = ty + 0.5; size = 1;
             }
             var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
-            if(dist > range + size / 2 - 0.5) continue;
+            if(dist > range + size / 2 - 0.1) continue;
             var gap = Math.max(-x - s, x - bw, -y - s, y - bh);
             list.push({x: x, y: y, tx: tx, ty: ty, order: gap * 1000 + dist});
         }
@@ -609,7 +650,7 @@ function hyperPlaces(bw, bh, tiled, proc, count){
                     mx = tx + 0.5; my = ty + 0.5; size = 1;
                 }
                 var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
-                if(dist > range + size / 2 - 0.5) continue;
+                if(dist > range + size / 2 - 0.1) continue;
                 cand.push({x: x, y: y, tx: tx, ty: ty, lane: base + s, dist: dist});
             }
         }
@@ -772,7 +813,20 @@ function build(o, hook){
             try{
                 if(C.progKey != progKey){
                     C.program = null;
-                    C.program = videoPrograms(lists, dh, q.px, cap, staticCap, first.w, first.h);
+                    var prog = null;
+                    // кадры меняются разом, если все команды кадра влезают в очередь дисплея
+                    if(maxLines <= ATOMIC_LIMIT * 3){
+                        try{
+                            prog = videoPrograms(lists, dh, q.px, Math.min(cap, ATOMIC_PART), staticCap, first.w, first.h, true);
+                            if(prog.busiest > ATOMIC_LIMIT) prog = null;
+                        }catch(e){
+                            if(e === CANCEL) throw e;
+                            prog = null;
+                        }
+                    }
+                    if(prog != null) prog.atomic = true;
+                    else prog = videoPrograms(lists, dh, q.px, cap, staticCap, first.w, first.h, false);
+                    C.program = prog;
                     C.progKey = progKey;
                 }
                 var room = best.name == "hyper-processor" ? hyperPlaces(bw, bh, tiled, best.proc, C.program.codes.length).length : best.spots;
@@ -813,7 +867,7 @@ function build(o, hook){
     if(spots.length < codes.length) throw new Error("Процессоры не помещаются: нужно " + codes.length + ", мест " + spots.length + ". Уменьши качество или FPS");
     spots = spots.slice(0, codes.length);
     var water = hyper ? pipes(spots, proc.size) : [];
-    codes = codes.map(c => c.replace("@time DELAY", "@time " + frameTime));
+    codes = codes.map(c => c.split("@time DELAY").join("@time " + frameTime));
     var images = {length: program.frames};
 
     var minX = 0, minY = 0, maxX = bw, maxY = bh;
@@ -871,7 +925,7 @@ function build(o, hook){
         procs: codes.length, width: width, height: height, frames: images.length,
         proc: proc, hyper: hyper, frameTime: frameTime,
         fps: fps, fpsMax: fpsTop, hyperMax: hyperTop, srcFps: multi ? sourceFps() : 0, notes: notes,
-        seconds: multi ? images.length / fps : 0, sel: sel
+        seconds: multi ? images.length / fps : 0, sel: sel, atomic: program.atomic === true
     };
 }
 
@@ -1093,6 +1147,7 @@ function refresh(){
                         "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
                         (result.frames > 1 ? "\nFPS: " + result.fps + ", длительность: " + result.seconds.toFixed(1) + " с" : "")).row();
                     result.notes.forEach(n => t.add("[scarlet]" + n).row());
+                    if(result.frames > 1) t.add(result.atomic ? "[accent]Кадры меняются целиком, без разрывов" : "[scarlet]Кадры тяжёлые для дисплея: возможны разрывы. Уменьши качество или размер").row();
                     t.add(costText(result.schematic)).row();
                     if(result.procs > 100) t.add("[scarlet]Очень много процессоров! Уменьши качество или размер, иначе стройка будет долгой").row();
                     if(result.hyper) t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").row();
