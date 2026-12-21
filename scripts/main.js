@@ -11,7 +11,7 @@ var VIDEO_SIDE = 256;   // самая длинная сторона кадра �
 var CHUNK = 120;        // команд в одной порции (буфер процессора вмещает 256)
 var WAIT_LEVEL = 750;   // порцию отправляем, только когда в очереди дисплея не больше этого
 var DISPLAY_RATE = 500;  // команд за тик, которые дисплей успевает нарисовать (на телефоне кадров бывает меньше 60)
-var DRAW_SECONDS = 1.5;  // за сколько секунд должна дорисоваться неподвижная картинка
+var DRAW_SECONDS = 0.4;  // за сколько секунд должна дорисоваться неподвижная картинка
 var ATOMIC_LIMIT = 900; // сколько команд за кадр можно отправить в дисплей разом, чтобы кадр сменился целиком
 var ATOMIC_PART = 250;  // команд в буфере процессора до отправки (в игре лимит 256)
 var MAX_LINES = 998;    // строк кода в одном процессоре
@@ -813,7 +813,7 @@ function buildInner(o, hook, lv, dry){
             sel = pick(fps);
             var lists = sel.map(rectsOf);
             cap = capFor(fps, sel.length, best.ipt);
-            staticCap = Math.max(cap, Math.min(MAX_LINES - 1, best.ipt * 90));
+            staticCap = Math.max(cap, Math.min(MAX_LINES - 1, Math.max(60, Math.round(best.ipt * 60 * DRAW_SECONDS))));
             var progKey = [fps, best.name, sel.join(",")].join("|");
             try{
                 if(C.progKey != progKey){
@@ -851,7 +851,7 @@ function buildInner(o, hook, lv, dry){
         var order = wanted == null ? ["micro-processor", "logic-processor"] : [wanted], chosen = null;
         for(var c = 0; c < order.length && chosen == null; c++){
             var inf = info(order[c]);
-            var cp = Math.min(MAX_LINES - 1, inf.ipt * 90 + 1);
+            var cp = Math.min(MAX_LINES - 1, Math.max(60, Math.round(inf.ipt * 60 * DRAW_SECONDS)) + 1);
             var need = Math.ceil(total / cp);
             if(need > inf.spots){ cp = MAX_LINES - 1; need = Math.ceil(total / cp); }
             var last = c == order.length - 1;
