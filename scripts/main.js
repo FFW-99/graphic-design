@@ -10,7 +10,7 @@ var VIDEO_SIDE = 256;   // самая длинная сторона кадра �
 // поэтому рисуем порциями и перед каждой ждём, пока в очереди дисплея появится место
 var CHUNK = 120;        // команд в одной порции (буфер процессора вмещает 256)
 var WAIT_LEVEL = 750;   // порцию отправляем, только когда в очереди дисплея не больше этого
-var DISPLAY_RATE = 1000; // команд за тик, которые дисплей успевает нарисовать
+var DISPLAY_RATE = 500;  // команд за тик, которые дисплей успевает нарисовать (на телефоне кадров бывает меньше 60)
 var DRAW_SECONDS = 1.5;  // за сколько секунд должна дорисоваться неподвижная картинка
 var MAX_LINES = 998;    // строк кода в одном процессоре
 var MAX_PROCS = 600;
@@ -588,41 +588,51 @@ function places(bw, bh, tiled, proc){
 // между каждой парой рядов дорожка из жидкостных маршрутизаторов
 function hyperPlaces(bw, bh, tiled, proc, count){
     var s = proc.size, range = proc.range / Vars.tilesize;
-    var cols = Math.max(Math.ceil(bw / s), Math.min(20, Math.ceil(Math.sqrt(count * 1.2))));
+    var cols = Math.floor(64 / s);
+    var x0 = Math.min(0, -Math.floor((cols * s - bw) / 2));
+    var groupH = s * 2 + 1;
+    var groups = Math.floor((64 - bh) / groupH);
+    // группы рядов чередуем: над дисплеем и под ним, так больше процессоров достаёт до него
     var list = [];
-    for(var k = 0; list.length < count && bh + k * (s * 2 + 1) < 64; k++){
-        var base = bh + k * (s * 2 + 1);
+    for(var g = 0; g < groups; g++){
+        var up = g % 2 == 0, k = Math.floor(g / 2);
+        var base = up ? bh + k * groupH : -(k + 1) * groupH;
+        var cand = [];
         for(var half = 0; half < 2; half++){
             var y = base + half * (s + 1);
-            for(var i = 0; i < cols && list.length < count; i++){
-                var x = i * s;
+            for(var i = 0; i < cols; i++){
+                var x = x0 + i * s;
                 var cx = x + s / 2, cy = y + s / 2;
                 var tx = 0, ty = 0, mx = bw / 2, my = bh / 2, size = bw;
                 if(tiled){
                     tx = Math.max(0, Math.min(bw - 1, Math.floor(cx)));
-                    ty = bh - 1;
+                    ty = up ? bh - 1 : 0;
                     mx = tx + 0.5; my = ty + 0.5; size = 1;
                 }
                 var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
                 if(dist > range + size / 2 - 0.5) continue;
-                list.push({x: x, y: y, tx: tx, ty: ty, lane: base + s});
+                cand.push({x: x, y: y, tx: tx, ty: ty, lane: base + s, dist: dist});
             }
         }
+        cand.sort((m, n) => m.dist - n.dist);
+        for(var j = 0; j < cand.length && list.length < count; j++) list.push(cand[j]);
+        if(list.length >= count) break;
     }
     return list;
 }
 
-// маршрутизаторы: колонна слева (x = -1) и дорожки вправо
+// маршрутизаторы: колонна слева и дорожки вправо
 function pipes(spots, size){
-    var lanes = {}, first = 1000, last = 0, out = [];
+    var lanes = {}, first = 1000, last = -1000, out = [], left = 1000;
     spots.forEach(p => {
-        lanes[p.lane] = Math.max(lanes[p.lane] || 0, p.x + size);
+        lanes[p.lane] = Math.max(lanes[p.lane] || -1000, p.x + size);
+        left = Math.min(left, p.x);
         first = Math.min(first, p.lane);
         last = Math.max(last, p.lane);
     });
-    for(var y = first; y <= last; y++) out.push({x: -1, y: y});
+    for(var y = first; y <= last; y++) out.push({x: left - 1, y: y});
     for(var key in lanes){
-        for(var x = 0; x < lanes[key]; x++) out.push({x: x, y: Number(key)});
+        for(var x = left; x < lanes[key]; x++) out.push({x: x, y: Number(key)});
     }
     return out;
 }
@@ -655,7 +665,7 @@ var MIN_CAP = 14;       // меньше строк на кадр нет смыс
 
 // сколько строк процессор успевает выполнить за кадр
 function capFor(fps, n, ipt){
-    return Math.min(Math.floor(ipt * 60 / fps * 0.85) - 8, Math.floor((MAX_LINES - 6 - n) / n));
+    return Math.min(Math.floor(ipt * 60 / fps * 0.7) - 8, Math.floor((MAX_LINES - 6 - n) / n));
 }
 
 // самый высокий FPS, который потянет процессор: по скорости, по числу мест и по очереди дисплея
@@ -813,7 +823,7 @@ function build(o, hook){
         maxX = Math.max(maxX, s.x + proc.size); maxY = Math.max(maxY, s.y + proc.size);
     });
     water.forEach(w => {
-        minX = Math.min(minX, w.x); maxX = Math.max(maxX, w.x + 1); maxY = Math.max(maxY, w.y + 1);
+        minX = Math.min(minX, w.x); minY = Math.min(minY, w.y); maxX = Math.max(maxX, w.x + 1); maxY = Math.max(maxY, w.y + 1);
     });
     var width = maxX - minX, height = maxY - minY;
     if(width > 64 || height > 64) throw new Error("Схема больше 64x64. Уменьши качество или размер");
