@@ -15,7 +15,8 @@ var DRAW_SECONDS = 1.5;  // за сколько секунд должна дор
 var ATOMIC_LIMIT = 900; // сколько команд за кадр можно отправить в дисплей разом, чтобы кадр сменился целиком
 var ATOMIC_PART = 250;  // команд в буфере процессора до отправки (в игре лимит 256)
 var MAX_LINES = 998;    // строк кода в одном процессоре
-var MAX_PROCS = 600;
+var MAX_PROCS = 900;
+var MAX_SIDE = 128;     // схему больше 128x128 игра не загрузит
 
 var QUALITY = [
     {name: "Низкое", px: 4, levels: 4},
@@ -37,13 +38,13 @@ var PROCS = [
     {name: "Гипер", block: "hyper-processor"}
 ];
 
-var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0, fps: 0};
+var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0, fps: 0, tearFree: true};
 var fpsText = "";
 var sourceId = 0;
 var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
 var CANCEL = "pixel-studio-cancelled";
 var texKey = null;              // для какого расчёта сейчас показаны картинки в окне
-var cache = null;       // последний расчёт кадров и кода: не повторяем, когда меняется только процессор
+var cache = null, cacheMap = {};       // последний расчёт кадров и кода: не повторяем, когда меняется только процессор
 var source = null;      // {name, frames: [{w, h, data, delay}]}
 var result = null;      // {schematic, ...}
 var errorText = null;
@@ -628,10 +629,10 @@ function places(bw, bh, tiled, proc){
 // между каждой парой рядов дорожка из жидкостных маршрутизаторов
 function hyperPlaces(bw, bh, tiled, proc, count){
     var s = proc.size, range = proc.range / Vars.tilesize;
-    var cols = Math.floor(64 / s);
+    var cols = Math.floor(MAX_SIDE / s);
     var x0 = Math.min(0, -Math.floor((cols * s - bw) / 2));
     var groupH = s * 2 + 1;
-    var groups = Math.floor((64 - bh) / groupH);
+    var groups = Math.floor((MAX_SIDE - bh) / groupH);
     // группы рядов чередуем: над дисплеем и под ним, так больше процессоров достаёт до него
     var list = [];
     for(var g = 0; g < groups; g++){
@@ -724,7 +725,7 @@ function spotCount(proc, bw, bh, tiled){
     return proc.name == "hyper-processor" ? hyperPlaces(bw, bh, tiled, proc, MAX_PROCS).length : places(bw, bh, tiled, proc).length;
 }
 
-function build(o, hook){
+function buildInner(o, hook, lv, dry){
     var type = TYPES[o.type], q = QUALITY[o.quality];
     var block = Vars.content.block(type.block);
     if(block == null) throw new Error("В этой версии игры нет такого дисплея");
@@ -745,12 +746,16 @@ function build(o, hook){
         dw = dh = block.displaySize;
     }
 
-    var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
-    if(cache == null || cache.key != key) cache = {key: key, scaled: {}, rects: {}, progKey: null, program: null};
+    var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, lv, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
+    if(cache == null || cache.key != key){
+        cache = cacheMap[key] || (cacheMap[key] = {key: key, scaled: {}, rects: {}, progKey: null, program: null});
+        var keys = Object.keys(cacheMap);
+        if(keys.length > 5) delete cacheMap[keys[0]];
+    }
     var C = cache;
     function image(idx){
         check();
-        if(C.scaled[idx] == null) C.scaled[idx] = scale(turn(source.frames[idx], o.rot, o.flip), dw, dh, q.px, q.levels, o.fill);
+        if(C.scaled[idx] == null) C.scaled[idx] = scale(turn(source.frames[idx], o.rot, o.flip), dw, dh, q.px, lv, o.fill);
         return C.scaled[idx];
     }
     function rectsOf(idx){
@@ -833,7 +838,8 @@ function build(o, hook){
                 if(C.program.codes.length > room) throw new Error("Процессоры не помещаются");
                 break;
             }catch(e){
-                if(e === CANCEL || fps <= 1 || tries++ >= 8) throw e;
+                if(e === CANCEL) throw e;
+                if(fps <= 1 || tries++ >= 8) throw new Error("Не хватает процессоров или мест даже на 1 FPS: выбери качество ниже или другой дисплей");
                 fps = Math.max(1, Math.floor(fps * 0.8));
             }
         }
@@ -861,6 +867,7 @@ function build(o, hook){
         }
         program = C.program;
     }
+    if(dry) return {atomic: program.atomic === true, busiest: program.busiest};
     var hyper = proc.name == "hyper-processor";
     var codes = program.codes;
     var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
@@ -879,7 +886,7 @@ function build(o, hook){
         minX = Math.min(minX, w.x); minY = Math.min(minY, w.y); maxX = Math.max(maxX, w.x + 1); maxY = Math.max(maxY, w.y + 1);
     });
     var width = maxX - minX, height = maxY - minY;
-    if(width > 64 || height > 64) throw new Error("Схема больше 64x64. Уменьши качество или размер");
+    if(width > MAX_SIDE || height > MAX_SIDE) throw new Error("Схема больше " + MAX_SIDE + "x" + MAX_SIDE + ". Уменьши качество или размер");
 
     var tiles = new Seq();
     var off = Math.floor((block.size - 1) / 2);
@@ -927,6 +934,31 @@ function build(o, hook){
         fps: fps, fpsMax: fpsTop, hyperMax: hyperTop, srcFps: multi ? sourceFps() : 0, notes: notes,
         seconds: multi ? images.length / fps : 0, sel: sel, atomic: program.atomic === true
     };
+}
+
+// для видео: если кадры не влезают в очередь дисплея, уменьшаем число цветов, чтобы кадр менялся целиком
+function build(o, hook){
+    var lv0 = QUALITY[o.quality].levels, lv = lv0;
+    if(source.frames.length > 1 && o.tearFree){
+        var probe = null;
+        try{
+            probe = buildInner(o, hook, lv, true);
+            var cur = lv;
+            for(var i = 0; i < 3 && !probe.atomic && cur > 4; i++){
+                var next = Math.max(4, Math.floor(cur * Math.pow(ATOMIC_LIMIT / Math.max(1, probe.busiest), 0.8) * (i == 0 ? 1 : 0.9)));
+                if(next >= cur) next = cur - 1;
+                cur = next;
+                probe = buildInner(o, null, cur, true);
+                if(probe.atomic) lv = cur;     // меньше цветов оставляем только если это помогло
+            }
+        }catch(e){
+            if(e === CANCEL) throw e;
+        }
+    }
+    var res = buildInner(o, hook, lv, false);
+    res.levels = lv;
+    res.reduced = lv < lv0;
+    return res;
 }
 
 // ---------- ресурсы ----------
@@ -1044,7 +1076,7 @@ function kick(){
     current = want;
     var load = pendingFile;
     pendingFile = null;
-    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc, fps: opt.fps};
+    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc, fps: opt.fps, tearFree: opt.tearFree};
 
     var thread = Threads.daemon(run(() => {
         var r = null, loadErr = null, buildErr = null;
@@ -1147,6 +1179,7 @@ function refresh(){
                         "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
                         (result.frames > 1 ? "\nFPS: " + result.fps + ", длительность: " + result.seconds.toFixed(1) + " с" : "")).row();
                     result.notes.forEach(n => t.add("[scarlet]" + n).row());
+                    if(result.reduced) t.add("[accent]Цветов уменьшено до " + result.levels + " уровней ради кадров без разрывов").row();
                     if(result.frames > 1) t.add(result.atomic ? "[accent]Кадры меняются целиком, без разрывов" : "[scarlet]Кадры тяжёлые для дисплея: возможны разрывы. Уменьши качество или размер").row();
                     t.add(costText(result.schematic)).row();
                     if(result.procs > 100) t.add("[scarlet]Очень много процессоров! Уменьши качество или размер, иначе стройка будет долгой").row();
@@ -1198,6 +1231,8 @@ function refresh(){
                 f.get().setMessageText("авто");
                 row.button("Применить", () => applyFps()).size(130, 46).pad(2);
                 row.button("Авто", () => { fpsText = ""; opt.fps = 0; schedule(null); }).size(90, 46).pad(2);
+                row.button("Без разрывов", Styles.togglet, () => { opt.tearFree = !opt.tearFree; schedule(null); })
+                    .size(170, 46).pad(2).checked(opt.tearFree).tooltip("Сам уменьшает число цветов, чтобы каждый кадр менялся целиком, без разрывов");
                 if(result != null && result.fpsMax > 0){
                     row.add("   В файле: " + result.srcFps + " FPS. Макс. на этом процессоре: " + result.fpsMax +
                         (result.hyperMax > result.fpsMax && result.proc.name != "hyper-processor" ? ", на гипере: " + result.hyperMax : "")).padLeft(6);
