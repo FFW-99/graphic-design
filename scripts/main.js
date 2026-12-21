@@ -3,13 +3,15 @@
 var LB = Packages.mindustry.world.blocks.logic.LogicBlock;
 var Schem = Packages.mindustry.game.Schematic;
 
-var MAX_FRAMES = 20;    // кадров из GIF и видео
+var MAX_FRAMES = 30;    // кадров в готовой схеме
+var MAX_SRC = 48;       // кадров, которые читаем из GIF и видео
 var VIDEO_SIDE = 256;   // самая длинная сторона кадра видео
 // дисплей принимает не больше 1024 команд за кадр, остальные теряются,
 // поэтому рисуем порциями и перед каждой ждём, пока в очереди дисплея появится место
 var CHUNK = 120;        // команд в одной порции (буфер процессора вмещает 256)
 var WAIT_LEVEL = 750;   // порцию отправляем, только когда в очереди дисплея не больше этого
-var DISPLAY_RATE = 400; // сколько команд в тик дисплей осиливает на деле
+var DISPLAY_RATE = 1000; // команд за тик, которые дисплей успевает нарисовать
+var DRAW_SECONDS = 1.5;  // за сколько секунд должна дорисоваться неподвижная картинка
 var MAX_LINES = 998;    // строк кода в одном процессоре
 var MAX_PROCS = 600;
 
@@ -17,7 +19,9 @@ var QUALITY = [
     {name: "Низкое", px: 4, levels: 4},
     {name: "Среднее", px: 3, levels: 6},
     {name: "Высокое", px: 2, levels: 8},
-    {name: "Макс", px: 1, levels: 16}
+    {name: "Макс", px: 1, levels: 16},
+    {name: "Ультра", px: 1, levels: 32},
+    {name: "Фото", px: 1, levels: 64}
 ];
 var TYPES = [
     {name: "Обычный", block: "logic-display"},
@@ -32,7 +36,8 @@ var PROCS = [
     {name: "Гипер", block: "hyper-processor"}
 ];
 
-var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0};
+var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0, fps: 0};
+var fpsText = "";
 var sourceId = 0;
 var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
 var CANCEL = "pixel-studio-cancelled";
@@ -185,9 +190,9 @@ function decodeGif(bytes){
     if(frames.length == 0) throw new Error("В GIF нет кадров");
 
     // прореживаем до MAX_FRAMES, сохраняя общую длительность
-    if(frames.length > MAX_FRAMES){
-        var picked = [], step = frames.length / MAX_FRAMES;
-        for(i = 0; i < MAX_FRAMES; i++){
+    if(frames.length > MAX_SRC){
+        var picked = [], step = frames.length / MAX_SRC;
+        for(i = 0; i < MAX_SRC; i++){
             var from = Math.floor(i * step), to = Math.floor((i + 1) * step), sum = 0;
             for(var k = from; k < to; k++) sum += frames[k].delay;
             picked.push({w: frames[from].w, h: frames[from].h, data: frames[from].data, delay: sum});
@@ -245,19 +250,25 @@ function decodeVideo(bytes){
         // кадры сразу просим маленькими: так декодер работает в разы быстрее
         var k = Math.min(1, VIDEO_SIDE / Math.max(vw, vh));
         var w = Math.max(1, Math.round(vw * k)), h = Math.max(1, Math.round(vh * k));
-        var n = Math.min(MAX_FRAMES, Math.max(2, Math.floor(dur / 250)));
+        // кадры берём с родным шагом видео, чтобы потом выбирать любой FPS
+        var rate = parseFloat(R.extractMetadata(25));
+        if(!(rate >= 1 && rate <= 120)) rate = 30;
+        var stepMs = 1000 / rate;
+        var n = Math.min(MAX_SRC, Math.max(2, Math.floor(dur / stepMs)));
         var frames = [], scaled = true;
         for(var i = 0; i < n; i++){
-            var at = Math.floor(dur * 1000 * i / n);
+            var at = Math.floor(stepMs * 1000 * i);
+            var shown = "Читаю видео: кадр " + (i + 1) + " из " + n;
+            Core.app.post(run(() => { busy = shown; if(dialog != null) refresh(); }));
             var bmp = null;
             if(scaled){
                 try{
-                    bmp = R.getScaledFrameAtTime(at, 2, w, h);     // Android 8.1 и новее
+                    bmp = R.getScaledFrameAtTime(at, 3, w, h);     // Android 8.1 и новее, точный кадр
                 }catch(e){
                     scaled = false;
                 }
             }
-            if(!scaled) bmp = R.getFrameAtTime(at, 2);             // ближайший ключевой кадр, это быстро
+            if(!scaled) bmp = R.getFrameAtTime(at, 3);
             if(bmp == null) continue;
             var bw = bmp.getWidth(), bh = bmp.getHeight();
             if(bw > w * 1.5){
@@ -267,7 +278,7 @@ function decodeVideo(bytes){
             var px = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, bw * bh);
             bmp.getPixels(px, 0, bw, 0, 0, bw, bh);
             // массив Java берём как есть: копировать его в JS по одному числу долго
-            frames.push({w: bw, h: bh, data: px, delay: Math.round(dur / n)});
+            frames.push({w: bw, h: bh, data: px, delay: stepMs});
         }
         if(frames.length == 0) throw new Error("Не удалось достать кадры из видео");
         return frames;
@@ -372,7 +383,6 @@ function scale(frame, dw, dh, px, levels, fill){
     return {w: gw, h: gh, data: out};
 }
 
-// объединяет одинаковые пиксели в прямоугольники
 function rects(img, x0, y0, w, h){
     var used = [], list = [];
     for(var y = 0; y < h; y++){
@@ -399,6 +409,17 @@ function rects(img, x0, y0, w, h){
     }
     list.sort((m, n) => m.c - n.c);
     return list;
+}
+
+// сколько строк кода займёт список прямоугольников (как у drawLines)
+function lineCount(list){
+    var lines = 0, chunk = 0, last = -1;
+    for(var i = 0; i < list.length; i++){
+        if(chunk >= CHUNK){ lines += 5; chunk = 0; last = -1; }
+        if(list[i].c != last){ last = list[i].c; lines++; chunk++; }
+        lines++; chunk++;
+    }
+    return lines + 5;
 }
 
 function flushLines(lines){
@@ -431,66 +452,109 @@ function drawLines(list, dh, px){
 }
 
 // делит экран на области, пока код каждой не влезет в один процессор
-function programs(images, dh, px, delay){
-    var out = [];
-    var longest = 0;    // самый длинный кадр среди всех процессоров
-    var maxStatic = 0;  // самая длинная неподвижная часть
-    var frameLines = []; // сколько команд суммарно у всех процессоров на каждый кадр
-    for(var fi = 0; fi < images.length; fi++) frameLines.push(0);
-    function split(x, y, w, h){
+function sameList(a, b){
+    if(a.length != b.length) return false;
+    for(var i = 0; i < a.length; i++){
+        var m = a[i], n = b[i];
+        if(m.x != n.x || m.y != n.y || m.w != n.w || m.h != n.h || m.c != n.c) return false;
+    }
+    return true;
+}
+
+// одна картинка: список режем подряд на куски по cap строк, на каждый свой процессор
+function staticPrograms(list, dh, px, cap){
+    var out = [], from = 0, longest = 0;
+    while(from < list.length){
+        check();
+        var lines = 6, chunk = 0, last = -1, to = from;
+        while(to < list.length){
+            var cost = 1;
+            if(chunk >= CHUNK) cost += 5;
+            var fresh = chunk >= CHUNK || list[to].c != last;
+            if(fresh) cost++;
+            if(lines + cost > cap && to > from) break;
+            if(chunk >= CHUNK){ chunk = 0; }
+            if(fresh){ last = list[to].c; chunk++; }
+            chunk++;
+            lines += cost;
+            to++;
+        }
+        var part = drawLines(list.slice(from, to), dh, px);
+        longest = Math.max(longest, part.length + 1);
+        out.push(part.join("\n") + "\nstop");
+        from = to;
+        if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
+    }
+    return {codes: out, longest: longest, maxStatic: longest, busiest: list.length, frames: 1};
+}
+
+// видео и GIF: экран делится на области, у каждой процессора свой набор кадров.
+// lists[i] - прямоугольники кадра i, cap - сколько строк на кадр, staticCap - для области, где ничего не меняется
+function videoPrograms(lists, dh, px, cap, staticCap, W, H){
+    var out = [], n = lists.length, busiest = new Array(n), longest = 0, maxStatic = 0, i;
+    for(i = 0; i < n; i++) busiest[i] = 0;
+    function split(x, y, w, h, ls){
         check();
         if(out.length > MAX_PROCS) return;
-        var parts = [], same = true, total = 0, i;
-        var area = w * h;
-        // заведомо не влезет: не считаем зря
-        if(area <= 4000){
-            for(i = 0; i < images.length; i++){
-                parts.push(drawLines(rects(images[i], x, y, w, h), dh, px));
-                if(i > 0 && parts[i].join("\n") != parts[0].join("\n")) same = false;
-            }
-            var n = same ? 1 : parts.length;
-            for(i = 0; i < n; i++) total += parts[i].length + 1;
-            if(n > 1) total += 5 + n;
-
-            if(total <= MAX_LINES){
-                if(n == 1){
-                    // картинка здесь не меняется: рисуем один раз и останавливаемся,
-                    // иначе процессор гонял бы одни и те же команды без конца
-                    maxStatic = Math.max(maxStatic, parts[0].length + 1);
-                    out.push(parts[0].join("\n") + "\nstop");
-                }else{
-                    for(i = 0; i < n; i++) frameLines[i] += parts[i].length;
-                    var code = ["op idiv f @time DELAY", "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
-                    var at = 5 + n;
-                    for(i = 0; i < n; i++) longest = Math.max(longest, parts[i].length + 1);
-                    for(i = 0; i < n; i++){
-                        code.push("jump " + at + " always 0 0");
-                        at += parts[i].length + 1;
-                    }
-                    for(i = 0; i < n; i++){
-                        code = code.concat(parts[i]);
-                        code.push("end");
-                    }
-                    out.push(code.join("\n"));
-                }
+        var counts = [], any = false, same = true;
+        for(i = 0; i < n; i++){
+            counts.push(ls[i].length == 0 ? 0 : lineCount(ls[i]));
+            if(ls[i].length > 0) any = true;
+            if(i > 0 && same && !sameList(ls[i], ls[0])) same = false;
+        }
+        if(!any) return;
+        var total = 0, worst = 0;
+        for(i = 0; i < n; i++){ total += counts[i] + 1; worst = Math.max(worst, counts[i]); }
+        total += 5 + n;
+        if(same){
+            if(counts[0] + 1 <= staticCap){
+                var part = drawLines(ls[0], dh, px);
+                maxStatic = Math.max(maxStatic, part.length + 1);
+                out.push(part.join("\n") + "\nstop");
                 return;
             }
+        }else if(worst <= cap && total <= MAX_LINES){
+            var parts = [];
+            for(i = 0; i < n; i++){
+                parts.push(ls[i].length == 0 ? [] : drawLines(ls[i], dh, px));
+                busiest[i] += parts[i].length;
+                longest = Math.max(longest, parts[i].length + 1);
+            }
+            var code = ["op idiv f @time DELAY", "op mod f f " + n, "jump 0 strictEqual f last", "set last f", "op add @counter @counter f"];
+            var at = 5 + n;
+            for(i = 0; i < n; i++){
+                code.push("jump " + at + " always 0 0");
+                at += parts[i].length + 1;
+            }
+            for(i = 0; i < n; i++){
+                code = code.concat(parts[i]);
+                code.push("end");
+            }
+            out.push(code.join("\n"));
+            return;
         }
-        if(w >= h && w > 1){
-            var a = Math.floor(w / 2);
-            split(x, y, a, h);
-            split(x + a, y, w - a, h);
-        }else if(h > 1){
-            var b = Math.floor(h / 2);
-            split(x, y, w, b);
-            split(x, y + b, w, h - b);
+        if(w <= 1 && h <= 1) throw new Error("FPS слишком высокий для этого процессора: поставь меньше");
+        var horizontal = w >= h && w > 1, a = horizontal ? Math.floor(w / 2) : Math.floor(h / 2);
+        var lo = [], hi = [];
+        for(i = 0; i < n; i++){
+            var l1 = [], l2 = [];
+            for(var k = 0; k < ls[i].length; k++){
+                var q = ls[i][k];
+                if((horizontal ? q.x - x : q.y - y) < a) l1.push(q); else l2.push(q);
+            }
+            lo.push(l1); hi.push(l2);
+        }
+        if(horizontal){
+            split(x, y, a, h, lo);
+            split(x + a, y, w - a, h, hi);
         }else{
-            throw new Error("Слишком много кадров для одного процессора");
+            split(x, y, w, a, lo);
+            split(x, y + a, w, h - a, hi);
         }
     }
-    split(0, 0, images[0].w, images[0].h);
+    split(0, 0, W, H, lists);
     if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
-    return {codes: out, longest: longest, maxStatic: maxStatic, busiest: Math.max.apply(null, frameLines), delay: delay};
+    return {codes: out, longest: longest, maxStatic: maxStatic, busiest: Math.max.apply(null, busiest), frames: n};
 }
 
 // ---------- расстановка блоков ----------
@@ -563,17 +627,65 @@ function pipes(spots, size){
     return out;
 }
 
+// какие кадры брать, чтобы получился нужный FPS (индексы кадров источника)
+function pick(fps){
+    var fr = source.frames;
+    if(fr.length == 1) return [0];
+    var step = 1000 / fps, total = 0, starts = [], i;
+    for(i = 0; i < fr.length; i++){ starts.push(total); total += fr[i].delay; }
+    var out = [], j = 0;
+    for(var k = 0; k < MAX_FRAMES; k++){
+        var t = k * step;
+        if(k > 0 && t >= total) break;
+        while(j + 1 < fr.length && starts[j + 1] <= t + 0.5) j++;
+        out.push(j);
+    }
+    return out;
+}
+
+// сколько кадров в секунду в самом файле
+function sourceFps(){
+    var fr = source.frames, total = 0;
+    if(fr.length == 1) return 0;
+    fr.forEach(f => total += f.delay);
+    return Math.max(1, Math.min(60, Math.round(1000 * fr.length / total)));
+}
+
+var MIN_CAP = 14;       // меньше строк на кадр нет смысла: один прямоугольник это уже 7 строк
+
+// сколько строк процессор успевает выполнить за кадр
+function capFor(fps, n, ipt){
+    return Math.min(Math.floor(ipt * 60 / fps * 0.85) - 8, Math.floor((MAX_LINES - 6 - n) / n));
+}
+
+// самый высокий FPS, который потянет процессор: по скорости, по числу мест и по очереди дисплея
+function fpsMax(ipt, spots, maxLines, top){
+    for(var f = top; f >= 1; f--){
+        var n = pick(f).length, cap = capFor(f, n, ipt);
+        if(cap < MIN_CAP) continue;
+        if(maxLines * 1.35 / cap > spots) continue;
+        if(maxLines > DISPLAY_RATE * 60 / f) continue;
+        return f;
+    }
+    return 0;
+}
+
+function spotCount(proc, bw, bh, tiled){
+    return proc.name == "hyper-processor" ? hyperPlaces(bw, bh, tiled, proc, MAX_PROCS).length : places(bw, bh, tiled, proc).length;
+}
+
 function build(o, hook){
     var type = TYPES[o.type], q = QUALITY[o.quality];
     var block = Vars.content.block(type.block);
     if(block == null) throw new Error("В этой версии игры нет такого дисплея");
     var tiled = o.type == 2;
-    var frames = source.frames.map(f => turn(f, o.rot, o.flip));
-    var first = frames[0];
+    var f0 = source.frames[0];
+    var odd = o.rot % 2 == 1;
+    var fw = odd ? f0.h : f0.w, fh = odd ? f0.w : f0.h;
 
     var bw, bh, dw, dh;
     if(tiled){
-        var aspect = first.w / first.h;
+        var aspect = fw / fh;
         bw = aspect >= 1 ? o.tiles : Math.max(2, Math.round(o.tiles * aspect));
         bh = aspect >= 1 ? Math.max(2, Math.round(o.tiles / aspect)) : o.tiles;
         dw = 32 * bw - 12;
@@ -584,44 +696,116 @@ function build(o, hook){
     }
 
     var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
-    var images, program, shown = false;
-    if(cache != null && cache.key == key){
-        images = cache.images;
-        program = cache.program;
-    }else{
-        images = frames.map(f => scale(f, dw, dh, q.px, q.levels, o.fill));
-        var sum = 0;
-        source.frames.forEach(f => sum += f.delay);
-        var delay = Math.max(200, Math.round(sum / source.frames.length));
-        // картинки готовы: сразу показываем их в окне, пока считается код
-        if(hook != null && texKey != key){
-            hook(originalPixmap(frames[0]), previewPixmap(images[0], q.px, dw, dh), key);
-            shown = true;
-        }
-        program = programs(images, dh, q.px, delay);
-        cache = {key: key, images: images, program: program};
+    if(cache == null || cache.key != key) cache = {key: key, scaled: {}, rects: {}, progKey: null, program: null};
+    var C = cache;
+    function image(idx){
+        check();
+        if(C.scaled[idx] == null) C.scaled[idx] = scale(turn(source.frames[idx], o.rot, o.flip), dw, dh, q.px, q.levels, o.fill);
+        return C.scaled[idx];
     }
-    if(!shown && hook != null && texKey != key) hook(originalPixmap(frames[0]), previewPixmap(images[0], q.px, dw, dh), key);
-    var codes = program.codes;
+    function rectsOf(idx){
+        if(C.rects[idx] == null){
+            var im = image(idx);
+            C.rects[idx] = rects(im, 0, 0, im.w, im.h);
+        }
+        return C.rects[idx];
+    }
+    // первая картинка готова: сразу показываем её в окне, пока считается код
+    var first = image(0);
+    if(hook != null && texKey != key) hook(originalPixmap(turn(f0, o.rot, o.flip)), previewPixmap(first, q.px, dw, dh), key);
 
     var wanted = PROCS[o.proc].block;
-    var proc = Vars.content.block(wanted || "micro-processor");
-    var hyper = wanted == "hyper-processor";
-    var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
-    // микропроцессор делает 2 команды в тик: на длинной программе картинка рисовалась бы секундами
-    var slow = Math.max(program.longest, program.maxStatic) > 300;
-    if(wanted == null && (images.length > 1 || slow || spots.length < codes.length)){
-        proc = Vars.content.block("logic-processor");
-        spots = places(bw, bh, tiled, proc);
+    function info(name){
+        var pr = Vars.content.block(name);
+        return {proc: pr, name: name, ipt: pr.instructionsPerTick, spots: spotCount(pr, bw, bh, tiled)};
     }
-    if(spots.length < codes.length) throw new Error("Процессоры не помещаются: нужно " + codes.length + ", мест " + spots.length + ". Уменьши качество или выбери другой процессор");
+    var multi = source.frames.length > 1;
+    var notes = [], program, proc, fps = 0, fpsTop = 0, hyperTop = 0, frameTime = 0, sel = [0];
+    var cap, staticCap;
+
+    if(multi){
+        var srcFps = sourceFps();
+        var wantFps = o.fps > 0 ? o.fps : Math.min(60, srcFps);
+        if(wantFps > srcFps){
+            notes.push("В файле всего " + srcFps + " FPS: больше ставить нет смысла, будут только лишние процессоры. Поставил " + srcFps);
+            wantFps = srcFps;
+        }
+        wantFps = Math.max(1, Math.min(60, wantFps));
+        var maxLines = 0;
+        pick(wantFps).forEach(idx => { maxLines = Math.max(maxLines, lineCount(rectsOf(idx))); });
+        var names = wanted == null ? ["micro-processor", "logic-processor"] : [wanted];
+        var infos = names.map(info), best = null, i;
+        var top = Math.min(60, srcFps);
+        for(i = 0; i < infos.length; i++){
+            infos[i].max = fpsMax(infos[i].ipt, infos[i].spots, maxLines, top);
+            if(best == null) best = infos[i];
+            if(infos[i].max >= wantFps){ best = infos[i]; break; }
+            if(infos[i].max > best.max) best = infos[i];
+        }
+        var hyp = info("hyper-processor");
+        hyperTop = fpsMax(hyp.ipt, hyp.spots, maxLines, top);
+        proc = best.proc;
+        fpsTop = best.max;
+        if(fpsTop < 1) throw new Error("Такое видео не потянет этот процессор даже на 1 FPS. Уменьши качество или выбери процессор получше");
+        fps = Math.min(wantFps, fpsTop);
+        if(wantFps > fpsTop){
+            notes.push("Максимум для этого процессора: " + fpsTop + " FPS, поставил " + fps +
+                (hyperTop > fpsTop && best.name != "hyper-processor" ? ". Гипер даст до " + hyperTop + " FPS" : ""));
+        }
+        // если по расчёту процессоров не хватило, снижаем FPS и пробуем снова
+        var asked = fps, tries = 0;
+        while(true){
+            sel = pick(fps);
+            var lists = sel.map(rectsOf);
+            cap = capFor(fps, sel.length, best.ipt);
+            staticCap = Math.max(cap, Math.min(MAX_LINES - 1, best.ipt * 90));
+            var progKey = [fps, best.name, sel.join(",")].join("|");
+            try{
+                if(C.progKey != progKey){
+                    C.program = null;
+                    C.program = videoPrograms(lists, dh, q.px, cap, staticCap, first.w, first.h);
+                    C.progKey = progKey;
+                }
+                var room = best.name == "hyper-processor" ? hyperPlaces(bw, bh, tiled, best.proc, C.program.codes.length).length : best.spots;
+                if(C.program.codes.length > room) throw new Error("Процессоры не помещаются");
+                break;
+            }catch(e){
+                if(e === CANCEL || fps <= 1 || tries++ >= 8) throw e;
+                fps = Math.max(1, Math.floor(fps * 0.8));
+            }
+        }
+        if(fps < asked) notes.push("Процессоров не хватило, FPS снижен до " + fps);
+        program = C.program;
+        frameTime = Math.round(1000 / fps);
+    }else{
+        var list = rectsOf(0), total = lineCount(list) + 1;
+        var order = wanted == null ? ["micro-processor", "logic-processor"] : [wanted], chosen = null;
+        for(var c = 0; c < order.length && chosen == null; c++){
+            var inf = info(order[c]);
+            var cp = Math.min(MAX_LINES - 1, inf.ipt * 90 + 1);
+            var need = Math.ceil(total / cp);
+            if(need > inf.spots){ cp = MAX_LINES - 1; need = Math.ceil(total / cp); }
+            var last = c == order.length - 1;
+            if(need <= inf.spots && (wanted != null || last || need <= 6)) chosen = {inf: inf, cap: cp};
+            else if(last) throw new Error("Процессоры не помещаются: нужно " + need + ", мест " + inf.spots + ". Уменьши качество или выбери другой процессор");
+        }
+        proc = chosen.inf.proc;
+        cap = chosen.cap;
+        var progKey1 = ["s", chosen.inf.name, cap].join("|");
+        if(C.progKey != progKey1){
+            C.program = staticPrograms(list, dh, q.px, cap);
+            C.progKey = progKey1;
+        }
+        program = C.program;
+    }
+    var hyper = proc.name == "hyper-processor";
+    var codes = program.codes;
+    var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
+    if(spots.length < codes.length) throw new Error("Процессоры не помещаются: нужно " + codes.length + ", мест " + spots.length + ". Уменьши качество или FPS");
     spots = spots.slice(0, codes.length);
     var water = hyper ? pipes(spots, proc.size) : [];
-
-    // кадр должен успеть нарисоваться: упираемся либо в скорость процессора, либо в дисплей
-    var ticks = Math.max(program.longest / proc.instructionsPerTick, program.busiest / DISPLAY_RATE);
-    var frameTime = Math.max(program.delay, Math.ceil(ticks * 1000 / 60) + 50);
     codes = codes.map(c => c.replace("@time DELAY", "@time " + frameTime));
+    var images = {length: program.frames};
 
     var minX = 0, minY = 0, maxX = bw, maxY = bh;
     spots.forEach(s => {
@@ -662,7 +846,7 @@ function build(o, hook){
     var tags = new StringMap();
     tags.put("name", source.name);
     tags.put("description", "Pixel Studio: " + type.name + " дисплей, " + proc.localizedName + ", процессоров " + codes.length +
-        (images.length > 1 ? ", кадров " + images.length : ""));
+        (images.length > 1 ? ", кадров " + images.length + ", " + fps + " FPS" : ""));
     var schematic = new Schem(tiles, tags, width, height);
 
     // теги схемы: иконка-гора (картинки и видео), каким дисплеем показывается и на каком процессоре
@@ -676,7 +860,9 @@ function build(o, hook){
     return {
         schematic: schematic, bw: bw, bh: bh, dw: dw, dh: dh, px: q.px,
         procs: codes.length, width: width, height: height, frames: images.length,
-        proc: proc, hyper: hyper, frameTime: frameTime
+        proc: proc, hyper: hyper, frameTime: frameTime,
+        fps: fps, fpsMax: fpsTop, hyperMax: hyperTop, srcFps: multi ? sourceFps() : 0, notes: notes,
+        seconds: multi ? images.length / fps : 0, sel: sel
     };
 }
 
@@ -774,6 +960,8 @@ function schedule(file){
     want++;
     if(file != null){
         pendingFile = file;
+        opt.fps = 0;
+        fpsText = "";
         opt.rot = 0;
         opt.flip = false;
     }
@@ -793,7 +981,7 @@ function kick(){
     current = want;
     var load = pendingFile;
     pendingFile = null;
-    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc};
+    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc, fps: opt.fps};
 
     var thread = Threads.daemon(run(() => {
         var r = null, loadErr = null, buildErr = null;
@@ -843,16 +1031,16 @@ function choose(){
     }
 }
 
+// схема сама никуда не сохраняется: либо берём в руку, либо сохраняем кнопкой
 function place(){
+    dialog.hide();
+    Vars.ui.schematics.hide();
+    Vars.control.input.useSchematic(result.schematic);
+}
+
+function save(){
     Vars.schematics.add(result.schematic);
-    if(Vars.state.isGame()){
-        dialog.hide();
-        Vars.ui.schematics.hide();
-        Vars.control.input.useSchematic(result.schematic);
-    }else{
-        Vars.ui.showInfo("Схема сохранена");
-        dialog.hide();
-    }
+    Vars.ui.showInfo("Схема сохранена в «Схемах»");
 }
 
 function choice(row, names, selected, w, set, hint){
@@ -894,7 +1082,8 @@ function refresh(){
                 if(result != null){
                     t.add("Процессоров: " + result.procs + "\nСхема: " + result.width + "x" + result.height +
                         "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
-                        (result.frames > 1 ? "\nКадр: " + result.frameTime + " мс" : "")).row();
+                        (result.frames > 1 ? "\nFPS: " + result.fps + ", длительность: " + result.seconds.toFixed(1) + " с" : "")).row();
+                    result.notes.forEach(n => t.add("[scarlet]" + n).row());
                     t.add(costText(result.schematic)).row();
                     if(result.procs > 100) t.add("[scarlet]Очень много процессоров! Уменьши качество или размер, иначе стройка будет долгой").row();
                     if(result.hyper) t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").row();
@@ -931,7 +1120,26 @@ function refresh(){
                 .size(115, 46).pad(2).checked(opt.flip);
             row.add("   Процессор:").padRight(6);
             choice(row, PROCS.map(x => x.name), opt.proc, 85, i => opt.proc = i, "Какой процессор рисует. Лучше процессор, быстрее кадры, но дороже");
-        }));
+        })).row();
+        if(source != null && source.frames.length > 1){
+            t.table(cons(row => {
+                var applyFps = () => {
+                    var v = parseInt(fpsText);
+                    opt.fps = v > 0 ? Math.min(60, v) : 0;
+                    schedule(null);
+                };
+                row.add("FPS:").padRight(6);
+                var f = row.field(fpsText, cons(x => fpsText = x)).width(80).pad(2);
+                f.get().setFilter(TextField.TextFieldFilter.digitsOnly);
+                f.get().setMessageText("авто");
+                row.button("Применить", () => applyFps()).size(130, 46).pad(2);
+                row.button("Авто", () => { fpsText = ""; opt.fps = 0; schedule(null); }).size(90, 46).pad(2);
+                if(result != null && result.fpsMax > 0){
+                    row.add("   В файле: " + result.srcFps + " FPS. Макс. на этом процессоре: " + result.fpsMax +
+                        (result.hyperMax > result.fpsMax && result.proc.name != "hyper-processor" ? ", на гипере: " + result.hyperMax : "")).padLeft(6);
+                }
+            }));
+        }
     })).padTop(4);
 }
 
@@ -939,8 +1147,10 @@ function open(){
     if(dialog == null){
         dialog = new BaseDialog("Pixel Studio");
         dialog.addCloseButton();
-        var b = dialog.buttons.button("Создать схему", Icon.ok, () => place()).size(240, 64);
-        b.get().setDisabled(boolp(() => result == null || busy != null));
+        var hand = dialog.buttons.button("Взять в руку", Icon.ok, () => place()).size(220, 64);
+        hand.get().setDisabled(boolp(() => result == null || busy != null || !Vars.state.isGame()));
+        var keep = dialog.buttons.button("Сохранить", Icon.save, () => save()).size(200, 64);
+        keep.get().setDisabled(boolp(() => result == null || busy != null));
     }
     refresh();
     dialog.show();
