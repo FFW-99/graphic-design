@@ -19,9 +19,8 @@ var QUALITY = [
     {name: "Низкое", px: 4, levels: 4},
     {name: "Среднее", px: 3, levels: 6},
     {name: "Высокое", px: 2, levels: 8},
-    {name: "Макс", px: 1, levels: 16},
-    {name: "Ультра", px: 1, levels: 32},
-    {name: "Фото", px: 1, levels: 64}
+    {name: "Отличное", px: 1, levels: 16},
+    {name: "Макс", px: 1, levels: 64}
 ];
 var TYPES = [
     {name: "Обычный", block: "logic-display"},
