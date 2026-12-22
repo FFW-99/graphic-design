@@ -1191,7 +1191,11 @@ function refresh(){
                     if(result.frames > 1) t.add(result.atomic ? "[accent]Кадры меняются целиком, без разрывов" : "[scarlet]Кадры тяжёлые для дисплея: возможны разрывы. Уменьши качество или размер").row();
                     t.add(costText(result.schematic)).row();
                     if(result.procs > 100) t.add("[scarlet]Очень много процессоров! Уменьши качество или размер, иначе стройка будет долгой").row();
-                    if(result.hyper) t.add("[scarlet]Гиперпроцессорам нужна криожидкость! Подведи её к маршрутизаторам слева").row();
+                    if(result.hyper){
+                        var cryo = (result.procs * 0.08 * 60).toFixed(0);
+                        t.add("[scarlet]Гиперпроцессорам нужна криожидкость: " + cryo + "/с на все " + result.procs + " шт. (по 4.8/с на каждый)").row();
+                        t.add("[scarlet]Если жидкости не хватает, процессоры замедляются, а картинка рвётся. Подведи её к колонне маршрутизаторов слева в нескольких местах").row();
+                    }
                     var banned = Vars.state.isGame() ? bannedText(result.schematic) : null;
                     if(banned != null) t.add("[scarlet]" + banned).row();
                     var lack = missing(result.schematic);
