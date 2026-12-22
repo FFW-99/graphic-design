@@ -725,7 +725,7 @@ function spotCount(proc, bw, bh, tiled){
     return proc.name == "hyper-processor" ? hyperPlaces(bw, bh, tiled, proc, MAX_PROCS).length : places(bw, bh, tiled, proc).length;
 }
 
-function buildInner(o, hook, lv, dry){
+function buildInner(o, hook, lv, dry, pxo){
     var type = TYPES[o.type], q = QUALITY[o.quality];
     var block = Vars.content.block(type.block);
     if(block == null) throw new Error("В этой версии игры нет такого дисплея");
@@ -746,7 +746,8 @@ function buildInner(o, hook, lv, dry){
         dw = dh = block.displaySize;
     }
 
-    var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, lv, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
+    var qpx = pxo || q.px;
+    var key = [source.id, o.type, tiled ? o.tiles : 0, o.quality, lv, qpx, o.fill ? 1 : 0, o.rot, o.flip ? 1 : 0].join("|");
     if(cache == null || cache.key != key){
         cache = cacheMap[key] || (cacheMap[key] = {key: key, scaled: {}, rects: {}, progKey: null, program: null});
         var keys = Object.keys(cacheMap);
@@ -755,7 +756,7 @@ function buildInner(o, hook, lv, dry){
     var C = cache;
     function image(idx){
         check();
-        if(C.scaled[idx] == null) C.scaled[idx] = scale(turn(source.frames[idx], o.rot, o.flip), dw, dh, q.px, lv, o.fill);
+        if(C.scaled[idx] == null) C.scaled[idx] = scale(turn(source.frames[idx], o.rot, o.flip), dw, dh, qpx, lv, o.fill);
         return C.scaled[idx];
     }
     function rectsOf(idx){
@@ -767,7 +768,7 @@ function buildInner(o, hook, lv, dry){
     }
     // первая картинка готова: сразу показываем её в окне, пока считается код
     var first = image(0);
-    if(hook != null && texKey != key) hook(originalPixmap(turn(f0, o.rot, o.flip)), previewPixmap(first, q.px, dw, dh), key);
+    if(hook != null && texKey != key) hook(originalPixmap(turn(f0, o.rot, o.flip)), previewPixmap(first, qpx, dw, dh), key);
 
     var wanted = PROCS[o.proc].block;
     function info(name){
@@ -822,7 +823,7 @@ function buildInner(o, hook, lv, dry){
                     // кадры меняются разом, если все команды кадра влезают в очередь дисплея
                     if(maxLines <= ATOMIC_LIMIT * 3){
                         try{
-                            prog = videoPrograms(lists, dh, q.px, Math.min(cap, ATOMIC_PART), staticCap, first.w, first.h, true);
+                            prog = videoPrograms(lists, dh, qpx, Math.min(cap, ATOMIC_PART), staticCap, first.w, first.h, true);
                             if(prog.busiest > ATOMIC_LIMIT) prog = null;
                         }catch(e){
                             if(e === CANCEL) throw e;
@@ -830,7 +831,7 @@ function buildInner(o, hook, lv, dry){
                         }
                     }
                     if(prog != null) prog.atomic = true;
-                    else prog = videoPrograms(lists, dh, q.px, cap, staticCap, first.w, first.h, false);
+                    else prog = videoPrograms(lists, dh, qpx, cap, staticCap, first.w, first.h, false);
                     C.program = prog;
                     C.progKey = progKey;
                 }
@@ -862,7 +863,7 @@ function buildInner(o, hook, lv, dry){
         cap = chosen.cap;
         var progKey1 = ["s", chosen.inf.name, cap].join("|");
         if(C.progKey != progKey1){
-            C.program = staticPrograms(list, dh, q.px, cap);
+            C.program = staticPrograms(list, dh, qpx, cap);
             C.progKey = progKey1;
         }
         program = C.program;
@@ -928,7 +929,7 @@ function buildInner(o, hook, lv, dry){
     });
 
     return {
-        schematic: schematic, bw: bw, bh: bh, dw: dw, dh: dh, px: q.px,
+        schematic: schematic, bw: bw, bh: bh, dw: dw, dh: dh, px: qpx,
         procs: codes.length, width: width, height: height, frames: images.length,
         proc: proc, hyper: hyper, frameTime: frameTime,
         fps: fps, fpsMax: fpsTop, hyperMax: hyperTop, srcFps: multi ? sourceFps() : 0, notes: notes,
@@ -938,26 +939,32 @@ function buildInner(o, hook, lv, dry){
 
 // для видео: если кадры не влезают в очередь дисплея, уменьшаем число цветов, чтобы кадр менялся целиком
 function build(o, hook){
-    var lv0 = QUALITY[o.quality].levels, lv = lv0;
+    var lv0 = QUALITY[o.quality].levels, px0 = QUALITY[o.quality].px, lv = lv0, px = px0;
     if(source.frames.length > 1 && o.tearFree){
-        var probe = null;
         try{
-            probe = buildInner(o, hook, lv, true);
-            var cur = lv;
-            for(var i = 0; i < 3 && !probe.atomic && cur > 4; i++){
-                var next = Math.max(4, Math.floor(cur * Math.pow(ATOMIC_LIMIT / Math.max(1, probe.busiest), 0.8) * (i == 0 ? 1 : 0.9)));
+            var probe = buildInner(o, hook, lv, true, px);
+            var cur = lv, i;
+            // сначала уменьшаем число цветов
+            for(i = 0; i < 3 && !probe.atomic && cur > 3; i++){
+                var next = Math.max(3, Math.floor(cur * Math.pow(ATOMIC_LIMIT / Math.max(1, probe.busiest), 0.8) * (i == 0 ? 1 : 0.9)));
                 if(next >= cur) next = cur - 1;
                 cur = next;
-                probe = buildInner(o, null, cur, true);
+                probe = buildInner(o, null, cur, true, px);
                 if(probe.atomic) lv = cur;     // меньше цветов оставляем только если это помогло
+            }
+            // не помогло: делаем пиксели крупнее
+            for(var q2 = px0 + 1; q2 <= 4 && !probe.atomic; q2++){
+                probe = buildInner(o, null, Math.min(lv0, 16), true, q2);
+                if(probe.atomic){ px = q2; lv = Math.min(lv0, 16); }
             }
         }catch(e){
             if(e === CANCEL) throw e;
         }
     }
-    var res = buildInner(o, hook, lv, false);
+    var res = buildInner(o, hook, lv, false, px);
     res.levels = lv;
     res.reduced = lv < lv0;
+    res.coarser = px > px0 ? px : 0;
     return res;
 }
 
@@ -1179,6 +1186,7 @@ function refresh(){
                         "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
                         (result.frames > 1 ? "\nFPS: " + result.fps + ", длительность: " + result.seconds.toFixed(1) + " с" : "")).row();
                     result.notes.forEach(n => t.add("[scarlet]" + n).row());
+                    if(result.coarser) t.add("[accent]Пиксели крупнее в " + result.coarser + " раза ради кадров без разрывов").row();
                     if(result.reduced) t.add("[accent]Цветов уменьшено до " + result.levels + " уровней ради кадров без разрывов").row();
                     if(result.frames > 1) t.add(result.atomic ? "[accent]Кадры меняются целиком, без разрывов" : "[scarlet]Кадры тяжёлые для дисплея: возможны разрывы. Уменьши качество или размер").row();
                     t.add(costText(result.schematic)).row();
