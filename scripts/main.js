@@ -681,12 +681,12 @@ function hyperPlaces(bw, bh, tiled, proc, count){
         if(list.length < count && c < maxCols) continue;
         var x1 = 1e9, x2 = -1e9, y1 = 0, y2 = bh;
         list.forEach(p => { x1 = Math.min(x1, p.x); x2 = Math.max(x2, p.x + s); y1 = Math.min(y1, p.y); y2 = Math.max(y2, p.y + s); });
-        var area = (Math.max(x2, bw) - Math.min(x1, 0) + 1) * (y2 - y1);
+        var w = Math.max(x2, bw) - Math.min(x1, 0) + 1, h = y2 - y1;
+        var area = Math.max(w, h) * 10000 + w * h;     // сначала почти квадрат, потом меньше площадь
         if(list.length > (best == null ? -1 : best.length) || (list.length == best.length && area < bestArea)){
             best = list;
             bestArea = area;
         }
-        if(list.length >= count) { /* дальше только шире, но может быть компактнее: проверяем все */ }
     }
     return best || [];
 }
