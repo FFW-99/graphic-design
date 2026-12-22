@@ -22,7 +22,6 @@ var QUALITY = [
     {name: "Низкое", px: 4, levels: 4},
     {name: "Среднее", px: 3, levels: 6},
     {name: "Высокое", px: 2, levels: 8},
-    {name: "Отличное", px: 1, levels: 16},
     {name: "Макс", px: 1, levels: 64}
 ];
 var TYPES = [
@@ -636,39 +635,40 @@ function places(bw, bh, tiled, proc){
     return list;
 }
 
-// гиперпроцессорам нужна криожидкость: ряды над и под дисплеем,
-// между каждой парой рядов дорожка из жидкостных маршрутизаторов
+// гиперпроцессорам нужна криожидкость: ряды процессоров с дорожкой из жидкостных маршрутизаторов
+// между каждой парой рядов. Дисплей стоит у правого края, слева от него тоже ряды, без пустых полос
 function hyperLayout(bw, bh, tiled, proc, count, cols){
     var s = proc.size, range = proc.range / Vars.tilesize;
-    var x0 = Math.min(0, -Math.floor((cols * s - bw) / 2));
     var groupH = s * 2 + 1;
-    var groups = Math.floor((MAX_SIDE - bh) / groupH);
-    // группы рядов чередуем: над дисплеем и под ним, так больше процессоров достаёт до него
-    var list = [];
-    for(var g = 0; g < groups; g++){
-        var up = g % 2 == 0, k = Math.floor(g / 2);
-        var base = up ? bh + k * groupH : -(k + 1) * groupH;
-        var cand = [];
+    var G = Math.ceil((range + bh) / groupH) + 1;
+    var cand = [];
+    for(var g = -G; g <= G; g++){
+        var base = g * groupH;
         for(var half = 0; half < 2; half++){
             var y = base + half * (s + 1);
             for(var i = 0; i < cols; i++){
-                var x = x0 + i * s;
+                var x = bw - (i + 1) * s;                      // правый край ряда вровень с дисплеем
+                if(x < bw && x + s > 0 && y < bh && y + s > 0) continue;   // это место дисплея
+                if(base + s >= 0 && base + s < bh && x + s > 0) continue;       // дорожка не должна пересекать дисплей
                 var cx = x + s / 2, cy = y + s / 2;
                 var tx = 0, ty = 0, mx = bw / 2, my = bh / 2, size = bw;
                 if(tiled){
                     tx = Math.max(0, Math.min(bw - 1, Math.floor(cx)));
-                    ty = up ? bh - 1 : 0;
+                    ty = Math.max(0, Math.min(bh - 1, Math.floor(cy)));
                     mx = tx + 0.5; my = ty + 0.5; size = 1;
                 }
                 var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
                 if(dist > range + size / 2 - 0.1) continue;
-                cand.push({x: x, y: y, tx: tx, ty: ty, lane: base + s, dist: dist});
+                cand.push({x: x, y: y, tx: tx, ty: ty, lane: base + s, dist: dist,
+                    key: Math.max((bw - cx) / 2, Math.abs(cy - bh / 2)) + dist / 1000});
             }
         }
-        cand.sort((m, n) => m.dist - n.dist);
-        for(var j = 0; j < cand.length && list.length < count; j++) list.push(cand[j]);
-        if(list.length >= count) break;
     }
+    cand.sort((m, n) => m.key - n.key);     // набираем почти квадрат
+    var list = cand.slice(0, count);
+    var y1 = 0, y2 = bh;
+    list.forEach(p => { y1 = Math.min(y1, p.y); y2 = Math.max(y2, p.y + s); });
+    if(y2 - y1 > MAX_SIDE) list = [];
     return list;
 }
 
@@ -695,7 +695,7 @@ function hyperPlaces(bw, bh, tiled, proc, count){
 function pipes(spots, size){
     var lanes = {}, first = 1000, last = -1000, out = [], left = 1000;
     spots.forEach(p => {
-        lanes[p.lane] = Math.max(lanes[p.lane] || -1000, p.x + size);
+        lanes[p.lane] = lanes[p.lane] === undefined ? p.x + size : Math.max(lanes[p.lane], p.x + size);
         left = Math.min(left, p.x);
         first = Math.min(first, p.lane);
         last = Math.max(last, p.lane);
