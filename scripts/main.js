@@ -603,33 +603,43 @@ function videoPrograms(lists, dh, px, cap, staticCap, W, H, atomic){
 // свободные места для процессоров вокруг дисплея, откуда достаёт связь
 function places(bw, bh, tiled, proc){
     var s = proc.size, range = proc.range / Vars.tilesize;
-    var R = Math.ceil(range) + 2;
+    var R = Math.ceil(range) + 2, n = Math.ceil(R / s) + 1;
     var list = [];
-    for(var y = -Math.ceil(R / s) * s; y < bh + R; y += s){
-        for(var x = -Math.ceil(R / s) * s; x < bw + R; x += s){
-            if(x + s > 0 && x < bw && y + s > 0 && y < bh) continue;
-            var cx = x + s / 2, cy = y + s / 2;
-            var tx = 0, ty = 0, mx = bw / 2, my = bh / 2, size = bw;
-            if(tiled){
-                tx = Math.max(0, Math.min(bw - 1, Math.floor(cx)));
-                ty = Math.max(0, Math.min(bh - 1, Math.floor(cy)));
-                mx = tx + 0.5; my = ty + 0.5; size = 1;
-            }
-            var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
-            if(dist > range + size / 2 - 0.1) continue;
-            var gap = Math.max(-x - s, x - bw, -y - s, y - bh);
-            list.push({x: x, y: y, tx: tx, ty: ty, order: gap * 1000 + dist});
+    function add(x, y){
+        var cx = x + s / 2, cy = y + s / 2;
+        var tx = 0, ty = 0, mx = bw / 2, my = bh / 2, size = bw;
+        if(tiled){
+            tx = Math.max(0, Math.min(bw - 1, Math.floor(cx)));
+            ty = Math.max(0, Math.min(bh - 1, Math.floor(cy)));
+            mx = tx + 0.5; my = ty + 0.5; size = 1;
+        }
+        var dist = Math.sqrt((cx - mx) * (cx - mx) + (cy - my) * (cy - my));
+        if(dist > range + size / 2 - 0.1) return;
+        var gap = Math.max(-x - s, x - bw, -y - s, y - bh);
+        list.push({x: x, y: y, tx: tx, ty: ty, order: gap * 1000 + dist});
+    }
+    // каждая сторона начинается вплотную к дисплею, без зазоров
+    var i, j;
+    for(i = -n; i <= n; i++){
+        for(j = 0; j < n; j++){
+            add(i * s, bh + j * s);              // сверху
+            add(i * s, -(j + 1) * s);            // снизу
+        }
+    }
+    for(j = 0; j * s + s <= bh; j++){
+        for(i = 0; i < n; i++){
+            add(-(i + 1) * s, j * s);            // слева
+            add(bw + i * s, j * s);              // справа
         }
     }
     list.sort((a, b) => a.order - b.order);
     return list;
 }
 
-// гиперпроцессорам нужна криожидкость: ряды над дисплеем,
+// гиперпроцессорам нужна криожидкость: ряды над и под дисплеем,
 // между каждой парой рядов дорожка из жидкостных маршрутизаторов
-function hyperPlaces(bw, bh, tiled, proc, count){
+function hyperLayout(bw, bh, tiled, proc, count, cols){
     var s = proc.size, range = proc.range / Vars.tilesize;
-    var cols = Math.floor(MAX_SIDE / s);
     var x0 = Math.min(0, -Math.floor((cols * s - bw) / 2));
     var groupH = s * 2 + 1;
     var groups = Math.floor((MAX_SIDE - bh) / groupH);
@@ -660,6 +670,25 @@ function hyperPlaces(bw, bh, tiled, proc, count){
         if(list.length >= count) break;
     }
     return list;
+}
+
+// перебираем ширину и берём самую компактную схему
+function hyperPlaces(bw, bh, tiled, proc, count){
+    var s = proc.size, maxCols = Math.floor(MAX_SIDE / s);
+    var best = null, bestArea = 1e9;
+    for(var c = Math.max(2, Math.ceil(bw / s)); c <= maxCols; c++){
+        var list = hyperLayout(bw, bh, tiled, proc, count, c);
+        if(list.length < count && c < maxCols) continue;
+        var x1 = 1e9, x2 = -1e9, y1 = 0, y2 = bh;
+        list.forEach(p => { x1 = Math.min(x1, p.x); x2 = Math.max(x2, p.x + s); y1 = Math.min(y1, p.y); y2 = Math.max(y2, p.y + s); });
+        var area = (Math.max(x2, bw) - Math.min(x1, 0) + 1) * (y2 - y1);
+        if(list.length > (best == null ? -1 : best.length) || (list.length == best.length && area < bestArea)){
+            best = list;
+            bestArea = area;
+        }
+        if(list.length >= count) { /* дальше только шире, но может быть компактнее: проверяем все */ }
+    }
+    return best || [];
 }
 
 // маршрутизаторы: колонна слева и дорожки вправо
