@@ -38,7 +38,7 @@ var PROCS = [
     {name: "Гипер", block: "hyper-processor"}
 ];
 
-var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0, fps: 0, tearFree: true};
+var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0, fps: 0};
 var fpsText = "";
 var sourceId = 0;
 var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
@@ -940,7 +940,7 @@ function buildInner(o, hook, lv, dry, pxo){
 // для видео: если кадры не влезают в очередь дисплея, уменьшаем число цветов, чтобы кадр менялся целиком
 function build(o, hook){
     var lv0 = QUALITY[o.quality].levels, px0 = QUALITY[o.quality].px, lv = lv0, px = px0;
-    if(source.frames.length > 1 && o.tearFree){
+    if(source.frames.length > 1){
         try{
             var probe = buildInner(o, hook, lv, true, px);
             var cur = lv, i;
@@ -1083,7 +1083,7 @@ function kick(){
     current = want;
     var load = pendingFile;
     pendingFile = null;
-    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc, fps: opt.fps, tearFree: opt.tearFree};
+    var o = {type: opt.type, quality: opt.quality, tiles: opt.tiles, fill: opt.fill, rot: opt.rot, flip: opt.flip, proc: opt.proc, fps: opt.fps};
 
     var thread = Threads.daemon(run(() => {
         var r = null, loadErr = null, buildErr = null;
@@ -1239,13 +1239,11 @@ function refresh(){
                 f.get().setMessageText("авто");
                 row.button("Применить", () => applyFps()).size(130, 46).pad(2);
                 row.button("Авто", () => { fpsText = ""; opt.fps = 0; schedule(null); }).size(90, 46).pad(2);
-                row.button("Без разрывов", Styles.togglet, () => { opt.tearFree = !opt.tearFree; schedule(null); })
-                    .size(170, 46).pad(2).checked(opt.tearFree).tooltip("Сам уменьшает число цветов, чтобы каждый кадр менялся целиком, без разрывов");
-                if(result != null && result.fpsMax > 0){
-                    row.add("   В файле: " + result.srcFps + " FPS. Макс. на этом процессоре: " + result.fpsMax +
-                        (result.hyperMax > result.fpsMax && result.proc.name != "hyper-processor" ? ", на гипере: " + result.hyperMax : "")).padLeft(6);
-                }
-            }));
+            })).left().row();
+            if(result != null && result.fpsMax > 0){
+                t.add("В файле: " + result.srcFps + " FPS. Макс. на этом процессоре: " + result.fpsMax +
+                    (result.hyperMax > result.fpsMax && result.proc.name != "hyper-processor" ? ", на гипере: " + result.hyperMax : "")).left().padTop(2).row();
+            }
         }
     })).padTop(4);
 }
