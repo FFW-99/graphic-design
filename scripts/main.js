@@ -38,7 +38,7 @@ var PROCS = [
     {name: "Гипер", block: "hyper-processor"}
 ];
 
-var opt = {type: 0, quality: 1, tiles: 6, fill: false, rot: 0, flip: false, proc: 0, fps: 0};
+var opt = {type: 0, quality: 1, tiles: 6, fill: true, rot: 0, flip: false, proc: 0, fps: 0};
 var fpsText = "";
 var sourceId = 0;
 var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
