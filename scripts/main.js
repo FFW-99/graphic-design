@@ -22,7 +22,8 @@ var QUALITY = [
     {name: "Низкое", px: 4, levels: 4},
     {name: "Среднее", px: 3, levels: 6},
     {name: "Высокое", px: 2, levels: 8},
-    {name: "Макс", px: 1, levels: 64}
+    {name: "Макс", px: 1, levels: 64},
+    {name: "Авто", auto: true}
 ];
 var TYPES = [
     {name: "Обычный", block: "logic-display"},
@@ -37,7 +38,7 @@ var PROCS = [
     {name: "Гипер", block: "hyper-processor"}
 ];
 
-var opt = {type: 0, quality: 1, tiles: 6, fill: true, rot: 0, flip: false, proc: 0, fps: 0};
+var opt = {type: 0, quality: 4, tiles: 6, fill: true, rot: 0, flip: false, proc: 0, fps: 0};
 var fpsText = "";
 var sourceId = 0;
 var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
@@ -897,7 +898,7 @@ function buildInner(o, hook, lv, dry, pxo){
         }
         program = C.program;
     }
-    if(dry) return {atomic: program.atomic === true, busiest: program.busiest};
+    if(dry) return {atomic: program.atomic === true, busiest: program.busiest, fps: fps, want: multi ? wantFps : 0};
     var hyper = proc.name == "hyper-processor";
     var codes = program.codes;
     var spots = hyper ? hyperPlaces(bw, bh, tiled, proc, codes.length) : places(bw, bh, tiled, proc);
@@ -967,9 +968,9 @@ function buildInner(o, hook, lv, dry, pxo){
 }
 
 // для видео: если кадры не влезают в очередь дисплея, уменьшаем число цветов, чтобы кадр менялся целиком
-function build(o, hook){
+function buildFixed(o, hook, reduce){
     var lv0 = QUALITY[o.quality].levels, px0 = QUALITY[o.quality].px, lv = lv0, px = px0;
-    if(source.frames.length > 1){
+    if(source.frames.length > 1 && reduce){
         try{
             var probe = buildInner(o, hook, lv, true, px);
             var cur = lv, i;
@@ -994,6 +995,39 @@ function build(o, hook){
     res.levels = lv;
     res.reduced = lv < lv0;
     res.coarser = px > px0 ? px : 0;
+    return res;
+}
+
+function copyOpt(o, quality){
+    var c = {};
+    for(var k in o) c[k] = o[k];
+    c.quality = quality;
+    return c;
+}
+
+// "Авто": самое высокое качество, которое не хуже самого простого по FPS и разрывам (и по месту)
+function build(o, hook){
+    if(!QUALITY[o.quality].auto) return buildFixed(o, hook, false);
+    function probe(i){
+        try{
+            return buildInner(copyOpt(o, i), null, QUALITY[i].levels, true, QUALITY[i].px);
+        }catch(e){
+            if(e === CANCEL) throw e;
+            return null;
+        }
+    }
+    var base = probe(0), pick = 0;
+    if(base != null){
+        for(var i = 3; i >= 1; i--){
+            var pr = probe(i);
+            if(pr != null && pr.fps >= base.fps && (pr.atomic || !base.atomic)){
+                pick = i;
+                break;
+            }
+        }
+    }
+    var res = buildFixed(copyOpt(o, pick), hook, base == null);
+    res.qualityName = QUALITY[pick].name;
     return res;
 }
 
@@ -1215,6 +1249,7 @@ function refresh(){
                         "\nКадров: " + result.frames + "\nСтавятся: " + result.proc.localizedName +
                         (result.frames > 1 ? "\nFPS: " + result.fps + ", длительность: " + result.seconds.toFixed(1) + " с" : "")).row();
                     result.notes.forEach(n => t.add("[scarlet]" + n).row());
+                    if(result.qualityName) t.add("[accent]Авто: выбрано качество «" + result.qualityName + "»").row();
                     if(result.coarser) t.add("[accent]Пиксели крупнее в " + result.coarser + " раза ради кадров без разрывов").row();
                     if(result.reduced) t.add("[accent]Цветов уменьшено до " + result.levels + " уровней ради кадров без разрывов").row();
                     if(result.frames > 1) t.add(result.atomic ? "[accent]Кадры меняются целиком, без разрывов" : "[scarlet]Кадры тяжёлые для дисплея: возможны разрывы. Уменьши качество или размер").row();
