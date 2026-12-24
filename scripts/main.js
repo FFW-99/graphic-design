@@ -380,9 +380,7 @@ function scale(frame, dw, dh, px, levels, fill){
                 }
             }
             r = Math.round(r / cnt); g = Math.round(g / cnt); b = Math.round(b / cnt);
-            // почти чёрное (у видео чёрный часто 16-20) делаем настоящим чёрным
-            if(r < 24 && g < 24 && b < 24) out.push(0);
-            else out.push((q[r] << 16) | (q[g] << 8) | q[b]);
+            out.push((q[r] << 16) | (q[g] << 8) | q[b]);
         }
     }
     return {w: gw, h: gh, data: out};
