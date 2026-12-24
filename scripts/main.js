@@ -379,7 +379,10 @@ function scale(frame, dw, dh, px, levels, fill){
                     r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255;
                 }
             }
-            out.push((q[Math.round(r / cnt)] << 16) | (q[Math.round(g / cnt)] << 8) | q[Math.round(b / cnt)]);
+            r = Math.round(r / cnt); g = Math.round(g / cnt); b = Math.round(b / cnt);
+            // почти чёрное (у видео чёрный часто 16-20) делаем настоящим чёрным
+            if(r < 24 && g < 24 && b < 24) out.push(0);
+            else out.push((q[r] << 16) | (q[g] << 8) | q[b]);
         }
     }
     return {w: gw, h: gh, data: out};
@@ -425,13 +428,19 @@ function lineCount(list){
 }
 
 // только цвета и прямоугольники, без отправки на дисплей
+function colorLine(c){
+    // нулевой цвет заменяем на (1,1,1): глазом не отличить, зато такой цвет точно рисуется
+    if(c == 0) return "draw color 1 1 1 255 0 0";
+    return "draw color " + (c >> 16) + " " + ((c >> 8) & 255) + " " + (c & 255) + " 255 0 0";
+}
+
 function rawLines(list, dh, px){
     var lines = [], last = -1;
     for(var i = 0; i < list.length; i++){
         var r = list[i];
         if(r.c != last){
             last = r.c;
-            lines.push("draw color " + (r.c >> 16) + " " + ((r.c >> 8) & 255) + " " + (r.c & 255) + " 255 0 0");
+            lines.push(colorLine(r.c));
         }
         lines.push("draw rect " + (r.x * px) + " " + (dh - (r.y + r.h) * px) + " " + (r.w * px) + " " + (r.h * px) + " 0 0");
     }
@@ -466,7 +475,7 @@ function drawLines(list, dh, px){
         }
         if(r.c != last){
             last = r.c;
-            lines.push("draw color " + (r.c >> 16) + " " + ((r.c >> 8) & 255) + " " + (r.c & 255) + " 255 0 0");
+            lines.push(colorLine(r.c));
             n++;
         }
         lines.push("draw rect " + (r.x * px) + " " + (dh - (r.y + r.h) * px) + " " + (r.w * px) + " " + (r.h * px) + " 0 0");
