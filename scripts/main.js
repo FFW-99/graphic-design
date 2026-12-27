@@ -496,7 +496,7 @@ function staticPrograms(list, dh, px, cap){
     var out = [], from = 0, longest = 0;
     while(from < list.length){
         check();
-        var lines = 6, chunk = 0, last = -1, to = from;
+        var lines = 8, chunk = 0, last = -1, to = from;
         while(to < list.length){
             var cost = 1;
             if(chunk >= CHUNK) cost += 5;
@@ -511,7 +511,9 @@ function staticPrograms(list, dh, px, cap){
         }
         var part = drawLines(list.slice(from, to), dh, px);
         longest = Math.max(longest, part.length + 1);
-        out.push(part.join("\n") + "\nstop");
+        // первый процессор сначала заливает экран чёрным, остальные чуть ждут, чтобы их рисунок лёг поверх
+        var head = out.length == 0 ? "draw clear 0 0 0 0 0 0\ndrawflush display1\n" : "wait 0.05\n";
+        out.push(head + part.join("\n") + "\nstop");
         from = to;
         if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
     }
