@@ -563,10 +563,11 @@ function staticPrograms(list, dh, px, cap){
         }
         var part = drawLines(list.slice(from, to), dh, px);
         longest = Math.max(longest, part.length + 8);
-        // первый процессор сначала заливает экран чёрным, остальные стартуют группами с задержкой, чтобы не переполнить
-        // общую очередь дисплея (лишние команды игра выбрасывает). Рисуем 3 прохода: что потерялось, дорисуется
+        // процессоры стартуют группами с задержкой, чтобы не переполнить общую очередь дисплея (лишние команды игра
+        // выбрасывает). Рисуем 3 прохода: что потерялось, дорисуется. Заливки экрана нет: процессоры строятся
+        // по очереди, и поздняя заливка стёрла бы уже нарисованное
         var n = out.length;
-        var head = n == 0 ? ["draw clear 0 0 0 0 0 0", "drawflush display1", "set pass 0"]
+        var head = n == 0 ? ["set pass 0"]
                           : ["wait " + (0.05 + Math.floor(n / STATIC_GROUP) * 0.03).toFixed(2), "set pass 0"];
         var tail = ["op add pass pass 1", "wait 0.7", "jump " + head.length + " lessThan pass 3", "stop"];
         out.push(head.concat(part, tail).join("\n"));
