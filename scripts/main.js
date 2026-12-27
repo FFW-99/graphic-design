@@ -40,6 +40,7 @@ var PROCS = [
 ];
 
 var opt = {type: 0, quality: 4, tiles: 6, fill: true, rot: 0, flip: false, proc: 0, fps: 0};
+var emojiText = "";
 var fpsText = "";
 var sourceId = 0;
 var want = 0, current = 0;      // номер последнего запроса и номер того, что считается сейчас
@@ -291,7 +292,57 @@ function decodeVideo(bytes){
     }
 }
 
+// эмодзи игры по имени (:alphachan:, :copper:, :duo:...): картинка берётся из атласа игры
+var emojiTex = null;
+function emojiFrame(name){
+    if(emojiTex == null){
+        emojiTex = {};
+        try{
+            var lines = String(Core.files.internal("icons/icons.properties").readString()).split("\n");
+            for(var i = 0; i < lines.length; i++){
+                var eq = lines[i].indexOf("=");
+                if(eq < 0) continue;
+                var nt = lines[i].substring(eq + 1).trim().split("|");
+                if(nt.length >= 2) emojiTex[nt[0]] = nt[1];
+            }
+        }catch(e){
+            Log.err("[graphic-design] icons.properties: " + e);
+        }
+        if(emojiTex.alphaaaa) emojiTex.alphachan = emojiTex.alphaaaa;
+    }
+    var region = null, tries = [emojiTex[name], emojiTex[name.toLowerCase()], name, name.toLowerCase()];
+    for(var t = 0; t < tries.length && region == null; t++){
+        if(tries[t] == null) continue;
+        var found = Core.atlas.find(String(tries[t]));
+        if(found.found()) region = found;
+    }
+    if(region == null) throw new Error("эмодзи :" + name + ": не найден");
+    var pr = null;
+    try{
+        var page = Packages.mindustry.ui.UI.packer.getPages().first();
+        if(region.texture == page.getTexture()){
+            pr = new Packages.arc.graphics.g2d.PixmapRegion(page.getPixmap(), region.getX(), region.getY(), region.width, region.height);
+        }
+    }catch(e){
+        pr = null;
+    }
+    if(pr == null) pr = Core.atlas.getPixmap(region);
+    var w = region.width, h = region.height, data = [];
+    for(var y = 0; y < h; y++){
+        for(var x = 0; x < w; x++){
+            var c = pr.get(x, y), a = c & 255;
+            var r = ((c >>> 24) & 255) * a / 255, g = ((c >>> 16) & 255) * a / 255, b = ((c >>> 8) & 255) * a / 255;
+            data.push((Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b));
+        }
+    }
+    return {w: w, h: h, data: data, delay: 100};
+}
+
 function loadFile(file){
+    if(typeof file.emoji === "string"){
+        source = {id: ++sourceId, name: file.emoji, frames: [emojiFrame(file.emoji)]};
+        return;
+    }
     var bytes = file.readBytes();
     var kind = sniff(bytes);
     var frames, pix;
@@ -1236,6 +1287,17 @@ function refresh(){
 
     // сверху: добавить файл
     c.button("Добавить файл", Icon.upload, () => choose()).size(320, 56).padBottom(6).row();
+    c.table(cons(row => {
+        var go = () => {
+            var name = String(emojiText).trim().replace(/^:+|:+$/g, "");
+            if(name.length == 0) return;
+            schedule({emoji: name});
+        };
+        row.add("Эмодзи:").padRight(6);
+        var f = row.field(emojiText, cons(x => emojiText = x)).width(220).pad(2);
+        f.get().setMessageText(":alphachan:");
+        row.button("Нарисовать", () => go()).size(150, 46).pad(2);
+    })).padBottom(6).row();
 
     // посередине: оригинал, рядом предпросмотр, справа сведения
     c.table(cons(m => {
