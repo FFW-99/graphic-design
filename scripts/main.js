@@ -13,6 +13,7 @@ var WAIT_LEVEL = 750;   // порцию отправляем, только ко�
 var DISPLAY_RATE = 500;  // команд за тик, которые дисплей успевает нарисовать (на телефоне кадров бывает меньше 60)
 var DRAW_SECONDS = 0.4;  // за сколько секунд должна дорисоваться неподвижная картинка
 var ATOMIC_LIMIT = 900; // сколько команд за кадр можно отправить в дисплей разом, чтобы кадр сменился целиком
+var STATIC_GROUP = 6;  // сколько процессоров статичной картинки стартуют одновременно
 var ATOMIC_PART = 250;  // команд в буфере процессора до отправки (в игре лимит 256)
 var MAX_LINES = 998;    // строк кода в одном процессоре
 var MAX_PROCS = 900;
@@ -496,7 +497,7 @@ function staticPrograms(list, dh, px, cap){
     var out = [], from = 0, longest = 0;
     while(from < list.length){
         check();
-        var lines = 8, chunk = 0, last = -1, to = from;
+        var lines = 12, chunk = 0, last = -1, to = from;
         while(to < list.length){
             var cost = 1;
             if(chunk >= CHUNK) cost += 5;
@@ -510,10 +511,14 @@ function staticPrograms(list, dh, px, cap){
             to++;
         }
         var part = drawLines(list.slice(from, to), dh, px);
-        longest = Math.max(longest, part.length + 1);
-        // первый процессор сначала заливает экран чёрным, остальные чуть ждут, чтобы их рисунок лёг поверх
-        var head = out.length == 0 ? "draw clear 0 0 0 0 0 0\ndrawflush display1\n" : "wait 0.05\n";
-        out.push(head + part.join("\n") + "\nstop");
+        longest = Math.max(longest, part.length + 8);
+        // первый процессор сначала заливает экран чёрным, остальные стартуют группами с задержкой, чтобы не переполнить
+        // общую очередь дисплея (лишние команды игра выбрасывает). Рисуем 3 прохода: что потерялось, дорисуется
+        var n = out.length;
+        var head = n == 0 ? ["draw clear 0 0 0 0 0 0", "drawflush display1", "set pass 0"]
+                          : ["wait " + (0.05 + Math.floor(n / STATIC_GROUP) * 0.03).toFixed(2), "set pass 0"];
+        var tail = ["op add pass pass 1", "wait 0.7", "jump " + head.length + " lessThan pass 3", "stop"];
+        out.push(head.concat(part, tail).join("\n"));
         from = to;
         if(out.length > MAX_PROCS) throw new Error("Слишком сложно: уменьши качество или размер");
     }
